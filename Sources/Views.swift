@@ -416,7 +416,9 @@ final class StripView: NSView {
         // In a pill of several sites, the active tab's site.
         let active = slot.tabs.count > 1 ? slot.tabs.firstIndex(where: \.active) : nil
         if isFront {
-            NSColor.white.withAlphaComponent(0.22).setFill()
+            // A browser pill stays darker, so its site icons (many drawn on
+            // clear ground) keep their colour and contrast.
+            NSColor.white.withAlphaComponent(slot.isTabs ? 0.1 : 0.22).setFill()
             NSBezierPath(roundedRect: pill, xRadius: 6, yRadius: 6).fill()
             // A short bar under the front window (under its active site, in
             // a browser pill), so it differs from the hovered icon by shape
@@ -425,14 +427,14 @@ final class StripView: NSView {
             NSColor.white.withAlphaComponent(0.9).setFill()
             NSBezierPath(roundedRect: NSRect(x: mid - 5, y: 0.5, width: 10, height: 2), xRadius: 1, yRadius: 1).fill()
         } else if slot.isTabs || lifted {
-            NSColor.white.withAlphaComponent(0.09).setFill()
+            NSColor.white.withAlphaComponent(0.06).setFill()
             NSBezierPath(roundedRect: pill, xRadius: 6, yRadius: 6).fill()
         }
         if let a = active, slot.info.parked == nil {
             // The active tab's site sits on its own backing, as a selected
             // tab does in a tab strip.
             let backing = NSRect(x: rects[a].midX - 10, y: rects[a].midY - 10, width: 20, height: 20)
-            NSColor.white.withAlphaComponent(0.16).setFill()
+            NSColor.white.withAlphaComponent(isFront ? 0.2 : 0.14).setFill()
             NSBezierPath(roundedRect: backing, xRadius: 4, yRadius: 4).fill()
         }
         if case .window(let id, let part)? = hovered, id == slot.info.id, !lifted {
@@ -446,11 +448,9 @@ final class StripView: NSView {
         }
         for (i, icon) in slot.icons.enumerated() {
             var alpha: CGFloat = 1
-            if slot.info.parked != nil {
-                alpha = 0.35
-            } else if slot.tabs.count > 1, !slot.tabs[i].active {
-                alpha = 0.5
-            }
+            // Site icons stay at full colour; the backing and the bar mark
+            // the active one.
+            if slot.info.parked != nil { alpha = 0.35 }
             if lifted { alpha *= 0.85 }
             if i < slot.tabs.count, slot.tabs[i].count > 1 {
                 // Several tabs of one site: a small stack, inside the icon's
