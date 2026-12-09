@@ -30,6 +30,11 @@ struct WindowFacts {
     var title: String?
     var checkedAt: UInt64
     var checks: Int
+    /// In the Dock; the bar shows it faded.
+    var minimized = false
+    /// The file or folder the window shows, when its app says (AXDocument):
+    /// the bar draws that file's icon, so an app's windows differ.
+    var document: String? = nil
 
     var isDocument: Bool {
         listed && (subrole == (kAXStandardWindowSubrole as String) || subrole == (kAXDialogSubrole as String))
@@ -58,6 +63,9 @@ enum AXEvent {
     case created(CGWindowID, pid_t)
     /// Focused or main window changed; the window when AX named one.
     case focused(CGWindowID?, pid_t)
+    /// One of the app's menu-bar menus opened, or one of its menus closed.
+    case menuOpened(pid_t)
+    case menuClosed(pid_t)
 }
 
 /// What a raise did, for the log, and whether the app may still carry it
@@ -79,6 +87,9 @@ struct AXUpdate {
 private let appLevelNotifications = [
     kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
     kAXApplicationHiddenNotification, kAXApplicationShownNotification,
+    // The bar steps aside while a menu-bar menu is open (Control-F2, the
+    // Help menu's search), so the open menu's title shows.
+    kAXMenuOpenedNotification, kAXMenuClosedNotification,
 ]
 private let windowLevelNotifications = [
     kAXUIElementDestroyedNotification, kAXWindowMiniaturizedNotification,
@@ -288,6 +299,73 @@ final class AXWorker {
             let summary = "\(result.steps)\(answering ? "" : " (app not answering, window server only)") in \(ms(msSince(start)))"
             let outcome = RaiseOutcome(summary: summary, mayLandLate: result.axTimedOut || !answering)
             DispatchQueue.main.async { done(outcome) }
+        }
+    }
+
+    /// Brings a minimised window back from the Dock, then to the front.
+    /// `done` gets nil when a newer raise was asked for before this started.
+    func restore(_ id: CGWindowID, pid: pid_t, _ done: @escaping (RaiseOutcome?) -> Void) {
+        let token = nextToken(\.latestRaise)
+        lane(pid).async {
+            guard self.isLatest(token, \.latestRaise) else { DispatchQueue.main.async { done(nil) }; return }
+            let start = uptimeNs()
+            guard self.answering(pid), let element = self.element(id, pid) else {
+                DispatchQueue.main.async { done(RaiseOutcome(summary: "restore: no AX element", mayLandLate: false)) }
+                return
+            }
+            let err = AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            if err == .cannotComplete { self.noteTimeout(pid, "a restore") }
+            let result = Raiser.raise(window: id, pid: pid, element: element, useAX: err != .cannotComplete)
+            let outcome = RaiseOutcome(summary: "restore=\(err.rawValue) \(result.steps) in \(ms(msSince(start)))",
+                                       mayLandLate: err == .cannotComplete || result.axTimedOut)
+            DispatchQueue.main.async { done(outcome) }
+        }
+    }
+
+    /// Presses the window's close button, as a click on it would.
+    func close(_ id: CGWindowID, pid: pid_t) {
+        lane(pid).async {
+            guard self.answering(pid), let element = self.element(id, pid) else { return }
+            var button: CFTypeRef?
+            let err = AXUIElementCopyAttributeValue(element, kAXCloseButtonAttribute as CFString, &button)
+            if err == .cannotComplete { self.noteTimeout(pid, "a close"); return }
+            guard err == .success, let button, CFGetTypeID(button) == AXUIElementGetTypeID() else {
+                Log.info("ax", "#\(id): no close button (\(err.rawValue))")
+                return
+            }
+            let pressed = AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString)
+            Log.info("ax", "#\(id): close pressed (\(pressed.rawValue))")
+        }
+    }
+
+    /// Sends the window to the Dock.
+    func minimize(_ id: CGWindowID, pid: pid_t) {
+        lane(pid).async {
+            guard self.answering(pid), let element = self.element(id, pid) else { return }
+            let err = AXUIElementSetAttributeValue(element, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+            if err == .cannotComplete { self.noteTimeout(pid, "a minimise") }
+            Log.info("ax", "#\(id): minimise (\(err.rawValue))")
+        }
+    }
+
+    /// Whether one of the app's menu-bar menus is open (its title is
+    /// selected), on main. False when the app doesn't answer.
+    func menuIsOpen(_ pid: pid_t, _ done: @escaping (Bool) -> Void) {
+        lane(pid).async {
+            var open = false
+            defer { let o = open; DispatchQueue.main.async { done(o) } }
+            guard self.answering(pid) else { return }
+            var bar: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXMenuBarAttribute as CFString, &bar) == .success,
+                  let bar, CFGetTypeID(bar) == AXUIElementGetTypeID() else { return }
+            var children: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(bar as! AXUIElement, kAXChildrenAttribute as CFString, &children) == .success,
+                  let items = children as? [AXUIElement] else { return }
+            for item in items {
+                var selected: CFTypeRef?
+                if AXUIElementCopyAttributeValue(item, kAXSelectedAttribute as CFString, &selected) == .success,
+                   (selected as? Bool) == true { open = true; return }
+            }
         }
     }
 
@@ -517,8 +595,18 @@ final class AXWorker {
         let subrole = err == .success ? value as? String : nil
         var titleValue: CFTypeRef?
         let titleErr = AXUIElementCopyAttributeValue(element, kAXTitleAttribute as CFString, &titleValue)
+        var minimizedValue: CFTypeRef?
+        let minimized = AXUIElementCopyAttributeValue(element, kAXMinimizedAttribute as CFString, &minimizedValue) == .success
+            && (minimizedValue as? Bool) == true
+        var documentValue: CFTypeRef?
+        var document: String?
+        if AXUIElementCopyAttributeValue(element, kAXDocumentAttribute as CFString, &documentValue) == .success,
+           let text = documentValue as? String, let url = URL(string: text), url.isFileURL {
+            document = url.path
+        }
         let checks = (facts[id]?.checks ?? 0) + 1
-        facts[id] = WindowFacts(pid: pid, listed: true, subrole: subrole, title: titleValue as? String, checkedAt: uptimeNs(), checks: checks)
+        facts[id] = WindowFacts(pid: pid, listed: true, subrole: subrole, title: titleValue as? String, checkedAt: uptimeNs(),
+                                checks: checks, minimized: minimized, document: document)
         elementLock.lock(); elements[id] = element; elementLock.unlock()
         Log.debug("ax", "window #\(id) pid \(pid): \(subrole ?? "no subrole")")
         if titleErr == .cannotComplete { markSlow(pid, "a title read"); return false }
@@ -590,10 +678,22 @@ final class AXWorker {
             publish(.closed(refconWindow), "ax:closed")
         case kAXWindowMiniaturizedNotification:
             Log.debug("axn", "minimized #\(refconWindow) pid \(pid)")
+            facts[refconWindow]?.minimized = true
             publish(.minimized(refconWindow), "ax:minimized")
         case kAXWindowDeminiaturizedNotification:
             Log.debug("axn", "restored #\(refconWindow) pid \(pid)")
+            facts[refconWindow]?.minimized = false
             publish(.restored(refconWindow), "ax:restored")
+        case kAXMenuOpenedNotification:
+            // Only the menu bar's menus: not context or pop-up menus.
+            var parent: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(element, kAXParentAttribute as CFString, &parent) == .success, let parent,
+                  CFGetTypeID(parent) == AXUIElementGetTypeID(),
+                  string(parent as! AXUIElement, kAXRoleAttribute) == (kAXMenuBarItemRole as String) else { return }
+            Log.debug("axn", "menu-bar menu opened pid \(pid)")
+            publish(.menuOpened(pid), "ax:menu")
+        case kAXMenuClosedNotification:
+            publish(.menuClosed(pid), "ax:menu")
         case kAXTitleChangedNotification:
             stats.titles += 1
             let title = facts[refconWindow] != nil ? string(element, kAXTitleAttribute) : nil

@@ -87,8 +87,47 @@ final class Controller: NSObject, StripViewDelegate {
     /// until a window list taken after that event confirms the order.
     private var focusHint: (pid: pid_t, id: CGWindowID, at: UInt64)?
 
+    // Minimised windows and windows of hidden apps: off screen, still on this
+    // desktop. The helper lists them (`parkedWindows`) on events and every 8 s.
+    private var parkedList: [CGWin] = []
+    private var parkedInFlight = false
+    private var parkedPending = false
+    /// Apps hidden right now, kept current by the workspace notifications.
+    private var appHidden = Set<pid_t>()
+    /// Parked windows AX hasn't described: their app is asked at most every 10 s.
+    private var parkedAsked: [pid_t: UInt64] = [:]
+    /// Windows the bar had no room for, per display: the "+3" list.
+    private var overflowed: [CGDirectDisplayID: [WinInfo]] = [:]
+
+    // The bar steps aside to show the menu bar while ⌥⌘ is held, and while a
+    // menu-bar menu is open (opened with Control-F2, say).
+    private var revealByKeys = false
+    private var revealByMenu = false
+    private var menuPid: pid_t = 0
+    private var revealWork: DispatchWorkItem?
+    private var menuCloseWork: DispatchWorkItem?
+    private var flagMonitors: [Any] = []
+    /// Key presses are watched only while ⌥⌘ are held: one makes the hold a
+    /// shortcut (⌥⌘→ and the like), not a request to see the menus.
+    private var keyMonitors: [Any] = []
+    private var keyDuringHold = false
+    /// A click on the bar's empty part shows the menus until one opens and
+    /// closes, or the pointer leaves the menu bar.
+    private var revealByClick = false
+    private var clickRevealTimer: Timer?
+    private var revealed: Bool { revealByKeys || revealByMenu || revealByClick }
+
+    // Window pictures in the tooltip (Preview.swift).
+    private let previewer = Previewer()
+    private var previewsAllowed = false
+
     // Interaction.
     private var hoveredID: CGWindowID?
+    private var hoveredTarget: Target?
+    /// The tab a press on a site icon asked for, switched to on release.
+    private var pendingTab: (id: CGWindowID, pid: pid_t, window: NSAppleEventDescriptor, tab: Int)?
+    /// The first tooltip waits for the pointer to rest on an icon.
+    private var showWork: DispatchWorkItem?
     private var hideWork: DispatchWorkItem?
     private var optimistic: (id: CGWindowID, until: UInt64)?
     private var lastRaise: [String: Any] = [:]
@@ -124,6 +163,14 @@ final class Controller: NSObject, StripViewDelegate {
     /// Width each display's icons need, from the last render: an island that
     /// changes width only matters when the icons don't fit under it.
     private var neededWidth: [CGDirectDisplayID: CGFloat] = [:]
+    /// Displays whose bar shows an older layout because the pointer is on
+    /// it (`hold`); the newer one shows once it leaves.
+    private var holding = Set<CGDirectDisplayID>()
+    /// Changes made on the bar itself (a drag, a setting) show at once,
+    /// pointer or not.
+    private var noHoldUntil: UInt64 = 0
+    /// Document icons with their app's badge, by app and path.
+    private var documentIcons: [String: NSImage] = [:]
 
     // Numbers for the log and the state file.
     private var refreshTimes = Ring(capacity: 200)
@@ -165,6 +212,14 @@ final class Controller: NSObject, StripViewDelegate {
         dnc.addObserver(self, selector: #selector(asleep), name: Notification.Name("com.apple.screenIsLocked"), object: nil)
         dnc.addObserver(self, selector: #selector(woke), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
         startPolling()
+        appHidden = Set(NSWorkspace.shared.runningApplications.filter(\.isHidden).map(\.processIdentifier))
+        startRevealWatch()
+        previewsAllowed = Previewer.allowed
+        if Setting.previews.isOn, !previewsAllowed, !UserDefaults.standard.bool(forKey: "askedScreenRecording") {
+            // Once: macOS shows its own prompt. Later, the bar's menu offers it.
+            UserDefaults.standard.set(true, forKey: "askedScreenRecording")
+            _ = CGRequestScreenCaptureAccess()
+        }
 
         // One list up front, on this thread, so the first panels know where
         // the island is.
@@ -173,6 +228,7 @@ final class Controller: NSObject, StripViewDelegate {
         if trusted { observeRegularApps() } else { promptForAccessibility() }
         buildPanels()
         refresh("start")
+        requestParked("start")
         checkMenuBar()
     }
 
@@ -197,6 +253,9 @@ final class Controller: NSObject, StripViewDelegate {
         // The last list is the old Space's, so don't show it again: fetch.
         requestList("space")
         schedule("space", [0.1, 0.25, 0.6])
+        parkedList = []
+        requestParked("space")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.requestParked("space") }
     }
 
     /// Refreshes after something that will change the window server's list
@@ -228,6 +287,9 @@ final class Controller: NSObject, StripViewDelegate {
         Log.debug("event", "quit \(app.localizedName ?? "?") pid \(pid)")
         appInfo[pid] = nil
         hiddenApps[pid] = nil
+        appHidden.remove(pid)
+        parkedAsked[pid] = nil
+        parkedList.removeAll { $0.pid == pid }
         observeAsked[pid] = nil
         tabReads[pid] = nil
         axWorker.forget(pid)
@@ -237,12 +299,20 @@ final class Controller: NSObject, StripViewDelegate {
     @objc private func appHiddenOrShown(_ note: Notification) {
         let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
         if note.name == NSWorkspace.didHideApplicationNotification {
-            if let pid { hiddenApps[pid] = uptimeNs() + 1_500_000_000 }
+            if let pid {
+                hiddenApps[pid] = uptimeNs() + 1_500_000_000
+                appHidden.insert(pid)
+            }
             schedule("hide", [0, 0.3, 1.0])
         } else {
-            if let pid { hiddenApps[pid] = nil }
+            if let pid {
+                hiddenApps[pid] = nil
+                appHidden.remove(pid)
+            }
             schedule("unhide", Controller.settleDelays)
         }
+        requestParked("hide")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.requestParked("hide") }
     }
 
     @objc private func woke() {
@@ -283,6 +353,18 @@ final class Controller: NSObject, StripViewDelegate {
         polls += 1
         if polls % 5 == 0 { checkTrust() }
         if polls % 15 == 0 { prune() }
+        if polls % 4 == 0 { requestParked("poll") }
+        if revealByMenu {
+            // A menu's close can go unannounced (its app quit, say).
+            let pid = menuPid
+            axWorker.menuIsOpen(pid) { [weak self] open in
+                guard let self, !open, self.revealByMenu, self.menuPid == pid else { return }
+                self.revealByMenu = false
+                self.revealByClick = false
+                self.applyReveal()
+            }
+        }
+        if !holding.isEmpty { releaseHeldLayout() }
         if polls % 30 == 0 { logMinute() }
         if polls % 8 == 0 {
             readShownBrowsers()
@@ -295,6 +377,11 @@ final class Controller: NSObject, StripViewDelegate {
     }
 
     private func checkTrust() {
+        let allowed = Previewer.allowed
+        if allowed != previewsAllowed {
+            previewsAllowed = allowed
+            Log.info("preview", "Screen Recording is now \(allowed ? "allowed" : "not allowed")")
+        }
         let now = AXIsProcessTrusted()
         guard now != trusted else { return }
         trusted = now
@@ -324,6 +411,7 @@ final class Controller: NSObject, StripViewDelegate {
             self.tabAttempts = self.tabAttempts.filter { existing.contains($0.key) }
             self.tabStale = self.tabStale.filter { existing.contains($0) }
             self.reportedRejects = self.reportedRejects.filter { existing.contains($0) }
+            self.previewer.prune(keeping: existing)
         }
     }
 
@@ -344,20 +432,48 @@ final class Controller: NSObject, StripViewDelegate {
         appFacts = update.apps
         let now = uptimeNs()
         switch update.event {
+        case .menuOpened(let pid)?:
+            menuCloseWork?.cancel()
+            menuPid = pid
+            if !revealByMenu {
+                revealByMenu = true
+                Log.debug("reveal", "a menu-bar menu opened: the bar steps aside")
+                applyReveal()
+            }
+        case .menuClosed(let pid)?:
+            // Moving from one menu to the next closes one and opens the next,
+            // in either order: look again once that has settled.
+            guard revealByMenu else { return }
+            menuCloseWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                axWorker.menuIsOpen(pid) { [weak self] open in
+                    guard let self, !open, self.revealByMenu, self.menuPid == pid else { return }
+                    self.revealByMenu = false
+                    self.revealByClick = false
+                    Log.debug("reveal", "menus closed: the bar is back")
+                    self.applyReveal()
+                }
+            }
+            menuCloseWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
         case .closed(let id)?:
             tombstones[id] = now + 1_500_000_000
             schedule(update.reason, [0, 0.3, 1.0])
         case .minimized(let id)?:
             tombstones[id] = now + 1_500_000_000
             schedule(update.reason, [0, 1.0])
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in self?.requestParked("minimized") }
         case .restored(let id)?:
             tombstones[id] = nil
             schedule(update.reason, Controller.settleDelays + [1.0])
+            requestParked("restored")
         case .hidden(let pid)?:
             hiddenApps[pid] = now + 1_500_000_000
+            appHidden.insert(pid)
             schedule(update.reason, [0, 1.0])
         case .shown(let pid)?:
             hiddenApps[pid] = nil
+            appHidden.remove(pid)
             schedule(update.reason, Controller.settleDelays)
         case .created(let id, _)?:
             unknownSince[id] = nil
@@ -436,6 +552,60 @@ final class Controller: NSObject, StripViewDelegate {
         }
     }
 
+    /// Asks the helper for the off-screen windows of the desktops on show
+    /// (minimised, or their app hidden), one request at a time.
+    private func requestParked(_ reason: String) {
+        guard Setting.showParked.isOn else {
+            if !parkedList.isEmpty {
+                parkedList = []
+                lastSignature = ""
+                Activity.run("apply(parked)") { applyList("parked") }
+            }
+            return
+        }
+        if parkedInFlight { parkedPending = true; return }
+        parkedInFlight = true
+        lister.request(.parked) { [weak self] reply in
+            guard let self else { return }
+            self.parkedInFlight = false
+            let changed = reply.windows.map(\.id) != self.parkedList.map(\.id)
+            self.parkedList = reply.windows
+            if changed { Activity.run("apply(parked)") { self.applyList("parked:\(reason)") } }
+            if self.parkedPending {
+                self.parkedPending = false
+                self.requestParked(reason)
+            }
+        }
+    }
+
+    /// Minimised windows and windows of hidden apps on this desktop: the
+    /// ones still animating away (on screen) and the ones the helper lists.
+    /// Only windows AX knows as document windows, so an app's helper windows
+    /// that sit off screen never show.
+    private func parkedWindows(_ all: [CGWin], shown: Set<CGWindowID>, display: (CGRect) -> CGDirectDisplayID) -> [WinInfo] {
+        guard Setting.showParked.isOn, trusted else { return [] }
+        var out: [WinInfo] = []
+        var seen = shown
+        var ask = Set<pid_t>()
+        let now = uptimeNs()
+        for w in all + parkedList where w.layer == 0 && w.frame.width >= 80 && w.frame.height >= 60 && w.pid != ownPid {
+            guard seen.insert(w.id).inserted, let app = info(for: w.pid), app.regular else { continue }
+            guard let f = facts[w.id] else {
+                if parkedList.contains(where: { $0.id == w.id }) { ask.insert(w.pid) }
+                continue
+            }
+            guard f.isDocument else { continue }
+            let kind: Parked
+            if f.minimized { kind = .minimized } else if appHidden.contains(w.pid) { kind = .hidden } else { continue }
+            out.append(WinInfo(id: w.id, pid: w.pid, appName: app.name, appKey: app.key, display: display(w.frame), parked: kind))
+        }
+        for pid in ask where now &- (parkedAsked[pid] ?? 0) > 10_000_000_000 {
+            parkedAsked[pid] = now
+            axWorker.resolve(pid, unknown: [], reason: "parked")
+        }
+        return out
+    }
+
     /// Works out the bar from `lastList` and what AX and the workspace say,
     /// and redraws if anything changed. Main thread; no window server calls.
     private func applyList(_ reason: String) {
@@ -451,6 +621,10 @@ final class Controller: NSObject, StripViewDelegate {
         for screen in NSScreen.screens {
             if let id = displayID(of: screen) { displays.append((id, CGDisplayBounds(id))) }
         }
+        func display(of frame: CGRect) -> CGDirectDisplayID {
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            return displays.first(where: { $0.1.contains(center) })?.0 ?? CGMainDisplayID()
+        }
 
         var shown: [WinInfo] = []
         var unknown: [pid_t: Set<CGWindowID>] = [:]
@@ -462,12 +636,11 @@ final class Controller: NSObject, StripViewDelegate {
             if let t = tombstones[w.id], t > now { continue }
             if let h = hiddenApps[w.pid], h > now { continue }
             guard decide(w, now: now, unknown: &unknown, nextCheck: &nextCheck) else { continue }
-            let center = CGPoint(x: w.frame.midX, y: w.frame.midY)
-            let display = displays.first(where: { $0.1.contains(center) })?.0 ?? CGMainDisplayID()
-            shown.append(WinInfo(id: w.id, pid: w.pid, appName: app.name, appKey: app.key, display: display))
+            shown.append(WinInfo(id: w.id, pid: w.pid, appName: app.name, appKey: app.key, display: display(of: w.frame)))
         }
+        let parked = parkedWindows(all, shown: Set(shown.map(\.id)), display: display(of:))
         laps.lap("filter")
-        for w in shown where showing(w.display) && (!tabTried.contains(w.id) || tabStale.contains(w.id)) {
+        for w in shown where Setting.siteIcons.isOn && showing(w.display) && (!tabTried.contains(w.id) || tabStale.contains(w.id)) {
             guard let bundleID = appInfo[w.pid]?.bundleID, Browsers.chromium[bundleID] != nil else { continue }
             if let r = tabReads[w.pid], r.planned || r.running { continue }   // its result decides
             let tries = tabAttempts[w.id, default: 0]
@@ -505,9 +678,9 @@ final class Controller: NSObject, StripViewDelegate {
         }
         laps.lap("front")
 
-        let ordered = order(shown)
+        let ordered = order(shown + parked)
         laps.lap("order")
-        let head = ordered.map { "\($0.id)@\($0.display)" }.joined(separator: ",") + "|\(frontID ?? 0)|"
+        let head = ordered.map { "\($0.id)@\($0.display)\($0.parked.map { ":" + $0.rawValue } ?? "")" }.joined(separator: ",") + "|\(frontID ?? 0)|"
         let signature = head + limitsSignature()
         if signature != lastSignature {
             let previous = lastSignature
@@ -636,6 +809,7 @@ final class Controller: NSObject, StripViewDelegate {
             let ra = appRank[a.appKey] ?? .max, rb = appRank[b.appKey] ?? .max
             if ra != rb { return ra < rb }
             if a.pid != b.pid { return a.pid < b.pid }
+            // Minimised and hidden windows keep their place, faded.
             return (firstSeen[a.id] ?? 0) < (firstSeen[b.id] ?? 0)
         }
     }
@@ -693,10 +867,26 @@ final class Controller: NSObject, StripViewDelegate {
         menuOwner = nil
         hiddenForFullScreen = []
         for screen in NSScreen.screens {
-            let height = screen.safeAreaInsets.top
-            guard height > 0, let id = displayID(of: screen) else { continue }
-            let width = screen.auxiliaryTopLeftArea?.width ?? (screen.frame.width / 2 - 90)
-            let frame = NSRect(x: screen.frame.minX, y: screen.frame.maxY - height, width: width, height: height)
+            guard let id = displayID(of: screen) else { continue }
+            let frame: NSRect
+            var rightArea: NSRect?
+            let notch = screen.safeAreaInsets.top
+            if notch > 0 {
+                let width = screen.auxiliaryTopLeftArea?.width ?? (screen.frame.width / 2 - 90)
+                frame = NSRect(x: screen.frame.minX, y: screen.frame.maxY - notch, width: width, height: notch)
+                if let right = screen.auxiliaryTopRightArea {
+                    rightArea = NSRect(x: screen.frame.maxX - right.width, y: frame.minY, width: right.width, height: notch)
+                }
+            } else {
+                // No notch: the bar sits in the empty middle of the menu bar,
+                // as wide as on the MacBook (at most 30% of the display), and
+                // covers nothing, so the menus stay where they are.
+                guard Setting.allDisplays.isOn, hasMenuBar(screen) else { continue }
+                let height = menuBarHeight(screen)
+                let notched = NSScreen.screens.compactMap { $0.safeAreaInsets.top > 0 ? $0.auxiliaryTopLeftArea?.width : nil }.first
+                let width = min(notched ?? 594, (screen.frame.width * 0.3).rounded())
+                frame = NSRect(x: (screen.frame.midX - width / 2).rounded(), y: screen.frame.maxY - height, width: width, height: height)
+            }
             let panel = blackPanel(frame)
             panel.acceptsMouseMovedEvents = true
             let view = StripView(frame: NSRect(origin: .zero, size: frame.size), display: id)
@@ -706,8 +896,7 @@ final class Controller: NSObject, StripViewDelegate {
             panels[id] = panel
             views[id] = view
             Log.info("panel", "display \(id): strip \(cgRect(fromAppKit: frame)) at level \(stripLevel.rawValue), \(orderIn(panel, display: id))")
-            if let right = screen.auxiliaryTopRightArea {
-                let area = NSRect(x: screen.frame.maxX - right.width, y: frame.minY, width: right.width, height: height)
+            if let area = rightArea {
                 let cover = blackPanel(NSRect(x: area.minX, y: area.minY, width: 1, height: area.height))
                 cover.contentView = NSView()
                 // On screen from the start, transparent while off: ordered in
@@ -723,8 +912,142 @@ final class Controller: NSObject, StripViewDelegate {
             }
         }
         lastSignature = ""
+        overflowed = [:]
+        if revealed { panels.values.forEach { setShown($0, false) } }
         updateCovers()
         checkMenuBar()
+    }
+
+    /// A display without a notch has a menu bar when every display gets its
+    /// own (separate Spaces), or when it is the main one.
+    private func hasMenuBar(_ screen: NSScreen) -> Bool {
+        NSScreen.screensHaveSeparateSpaces || screen == NSScreen.screens.first
+    }
+
+    private func menuBarHeight(_ screen: NSScreen) -> CGFloat {
+        let height = screen.frame.maxY - screen.visibleFrame.maxY
+        return height >= 20 && height <= 50 ? height : 24
+    }
+
+    // MARK: - Showing the menu bar
+
+    /// ⌥⌘ held for 0.45 s with no other key fades the bar out, so the menus
+    /// under it show and take clicks, until either key is let go. A key
+    /// pressed during the hold (⌥⌘→ to change tabs, say) makes it a shortcut:
+    /// no fade until both are let go, and a fade already on ends. Needs
+    /// Accessibility, like every key monitor.
+    private func startRevealWatch() {
+        let handler: (NSEvent) -> Void = { [weak self] event in self?.modifiersChanged(event.modifierFlags) }
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: handler) { flagMonitors.append(monitor) }
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { handler($0); return $0 }) { flagMonitors.append(monitor) }
+    }
+
+    private static let revealKeys: NSEvent.ModifierFlags = [.command, .option]
+
+    private func modifiersChanged(_ flags: NSEvent.ModifierFlags) {
+        let held = flags.intersection([.command, .option, .control, .shift]) == Controller.revealKeys
+        if held {
+            guard !revealByKeys, revealWork == nil, !keyDuringHold else { return }
+            watchKeys(true)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.revealWork = nil
+                guard !self.keyDuringHold,
+                      NSEvent.modifierFlags.intersection([.command, .option, .control, .shift]) == Controller.revealKeys else { return }
+                self.revealByKeys = true
+                Log.debug("reveal", "⌥⌘ held: the bar steps aside")
+                self.applyReveal()
+            }
+            revealWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
+        } else {
+            revealWork?.cancel()
+            revealWork = nil
+            if flags.intersection([.command, .option]).isEmpty {
+                keyDuringHold = false
+                watchKeys(false)
+            }
+            guard revealByKeys else { return }
+            revealByKeys = false
+            applyReveal()
+        }
+    }
+
+    private func watchKeys(_ on: Bool) {
+        if on {
+            guard keyMonitors.isEmpty else { return }
+            let handler: (NSEvent) -> Void = { [weak self] _ in self?.keyPressedDuringHold() }
+            if let m = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: handler) { keyMonitors.append(m) }
+            if let m = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { handler($0); return $0 }) { keyMonitors.append(m) }
+        } else {
+            keyMonitors.forEach(NSEvent.removeMonitor)
+            keyMonitors = []
+        }
+    }
+
+    private func keyPressedDuringHold() {
+        guard !NSEvent.modifierFlags.intersection([.command, .option]).isEmpty else { watchKeys(false); return }
+        keyDuringHold = true
+        revealWork?.cancel()
+        revealWork = nil
+        guard revealByKeys else { return }
+        revealByKeys = false
+        Log.debug("reveal", "a key was pressed with ⌥⌘: the bar is back")
+        applyReveal()
+    }
+
+    /// A click on the bar's empty part: the menus show, the same as holding
+    /// ⌥⌘, until a menu opens and closes or the pointer leaves the menu bar.
+    func emptyClicked(in view: StripView) {
+        guard !revealed else { return }
+        revealByClick = true
+        Log.debug("reveal", "a click on the empty bar: the menus show")
+        applyReveal()
+        let display = view.display
+        clickRevealTimer?.invalidate()
+        clickRevealTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] timer in
+            guard let self, self.revealByClick else { timer.invalidate(); return }
+            // An open menu ends it when it closes (`.menuClosed`).
+            if self.revealByMenu { return }
+            guard let panel = self.panels[display],
+                  let screen = NSScreen.screens.first(where: { displayID(of: $0) == display }) else { self.endClickReveal(); return }
+            let band = NSRect(x: screen.frame.minX, y: panel.frame.minY - 2, width: screen.frame.width, height: panel.frame.height + 4)
+            if !band.contains(NSEvent.mouseLocation) { self.endClickReveal() }
+        }
+    }
+
+    private func endClickReveal() {
+        clickRevealTimer?.invalidate()
+        clickRevealTimer = nil
+        guard revealByClick else { return }
+        revealByClick = false
+        applyReveal()
+    }
+
+    /// Fades the strips (and the covers) out while the menus should show,
+    /// and back in after. They stay ordered in, as on full-screen Spaces.
+    private func applyReveal() {
+        let hide = revealed
+        for (display, panel) in panels {
+            let shown = !hide && !hiddenForFullScreen.contains(display)
+            panel.ignoresMouseEvents = !shown
+            let alpha: CGFloat = shown ? 1 : 0
+            guard panel.alphaValue != alpha else { continue }
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                panel.animator().alphaValue = alpha
+            }
+        }
+        updateCovers()
+        if hide {
+            showWork?.cancel()
+            hoveredID = nil
+            hoveredTarget = nil
+            hideTooltip(now: true)
+        } else {
+            views.values.forEach { $0.followPointer() }
+        }
+        writeState()
     }
 
     /// A borderless black panel on the strip's level, on every Space.
@@ -767,11 +1090,12 @@ final class Controller: NSObject, StripViewDelegate {
         for (display, panel) in panels {
             let hide = fullScreen.contains("Main") || displayUUID[display].map { fullScreen.contains($0) } == true
             guard hide != hiddenForFullScreen.contains(display) else { continue }
-            setShown(panel, !hide)
+            setShown(panel, !hide && !revealed)
             if hide {
                 hiddenForFullScreen.insert(display)
                 if let id = tooltip.windowID, views[display]?.slots.contains(where: { $0.info.id == id }) == true {
                     hoveredID = nil
+                    hoveredTarget = nil
                     hideTooltip(now: true)
                 }
                 Log.info("panel", "display \(display): hidden, a full-screen app is showing")
@@ -903,10 +1227,14 @@ final class Controller: NSObject, StripViewDelegate {
             guard let self, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             var ends = self.menuOwner == pid ? self.menuEnd : [:]
             var note = "pid \(pid): menus not readable yet, cover off"
-            if let frame, let display = self.covers.keys.first(where: { CGDisplayBounds($0).contains(CGPoint(x: frame.midX, y: frame.midY)) }) {
-                ends[display] = frame.maxX
+            let displays = NSScreen.screens.compactMap(displayID(of:))
+            if let frame, let source = displays.first(where: { CGDisplayBounds($0).contains(CGPoint(x: frame.midX, y: frame.midY)) }) {
+                // Every display's menu bar shows the same menus at the same
+                // place: AX describes the one on the active display.
+                let offset = frame.maxX - CGDisplayBounds(source).minX
+                for display in self.covers.keys { ends[display] = CGDisplayBounds(display).minX + offset }
                 self.menuOwner = pid
-                note = "pid \(pid): menus end at x \(Int(frame.maxX)) on display \(display)"
+                note = "pid \(pid): menus end \(Int(offset)) pt from a display's left edge"
             }
             guard ends != self.menuEnd else { return }
             self.menuEnd = ends
@@ -919,7 +1247,7 @@ final class Controller: NSObject, StripViewDelegate {
         for (display, cover) in covers {
             guard let area = coverArea[display] else { continue }
             let width = min(area.width, max(0, (menuEnd[display] ?? 0) + 6 - area.minX))
-            if width < 1 || hiddenForFullScreen.contains(display) {
+            if width < 1 || hiddenForFullScreen.contains(display) || revealed {
                 if cover.alphaValue > 0 {
                     setShown(cover, false)
                     Log.info("cover", "display \(display): off")
@@ -937,51 +1265,182 @@ final class Controller: NSObject, StripViewDelegate {
         }
     }
 
+    /// Lays out each display's icons. Browser windows show one icon per
+    /// site, up to 8, in a pill as wide as its sites. When they don't fit, in
+    /// this order: app icons lose some padding (30 to 24 pt; the icons keep
+    /// 20 pt); browser pills are cut to the same number of places together;
+    /// minimised and hidden windows move to the "+N" list; and whatever
+    /// still doesn't fit moves to the list from the end.
+    ///
+    /// While the pointer is on a bar, nothing there moves under it (`hold`).
     private func render(_ ordered: [WinInfo], front: CGWindowID?) {
+        let now = uptimeNs()
         for (display, view) in views {
             let windows = ordered.filter { $0.display == display }
             let limit = caps[display] ?? view.bounds.width
-            let groups = max(0, Set(windows.map(\.pid)).count - 1)
-            var sets = windows.map { iconSet(for: $0) }
-            let needed = leadingInset + sets.reduce(0) { $0 + tabSlotWidth($1.icons.count) } + CGFloat(groups) * groupGap
-            neededWidth[display] = needed
+            let tabs = windows.map { w -> TabIcons? in
+                guard w.parked == nil, Setting.siteIcons.isOn, let t = tabIcons[w.id], !t.isEmpty else { return nil }
+                return t
+            }
+            let places = tabs.map { $0.map { min($0.groups.count, maxTabIcons) } ?? 0 }
+            var sets = windows.indices.map { iconSet(for: windows[$0], tabs: tabs[$0], places: places[$0]) }
+            var included = Array(windows.indices)
             var slot = slotWidth
-            if needed > limit, !windows.isEmpty {
-                // Too many: browser windows keep only their first site icon,
-                // then every slot narrows.
-                sets = sets.map { ($0.tabs ? Array($0.icons.prefix(1)) : $0.icons, $0.tabs, $0.key + "/1") }
-                if leadingInset + CGFloat(windows.count) * slotWidth + CGFloat(groups) * groupGap > limit {
-                    slot = max(minSlotWidth, (limit - leadingInset - CGFloat(groups) * groupGap) / CGFloat(windows.count))
+            func width(_ i: Int) -> CGFloat { sets[i].places > 1 ? tabSlotWidth(sets[i].places) : slot }
+            func needed(chip: Bool) -> CGFloat {
+                var x = leadingInset
+                var previous: pid_t?
+                for i in included {
+                    if let p = previous, p != windows[i].pid { x += groupGap }
+                    x += width(i)
+                    previous = windows[i].pid
+                }
+                return x + (chip ? overflowGap + overflowWidth : 0)
+            }
+            neededWidth[display] = needed(chip: false)
+            if needed(chip: false) > limit + 0.5, !windows.isEmpty {
+                slot = minSlotWidth
+                var cap = places.max() ?? 0
+                while needed(chip: false) > limit + 0.5, cap > 1 {
+                    cap -= 1
+                    for i in windows.indices where places[i] > cap {
+                        sets[i] = iconSet(for: windows[i], tabs: tabs[i], places: cap)
+                    }
+                }
+                if needed(chip: false) > limit + 0.5 { included.removeAll { windows[$0].parked != nil } }
+                if needed(chip: included.count < windows.count) > limit + 0.5 {
+                    while !included.isEmpty, needed(chip: true) > limit + 0.5 { included.removeLast() }
                 }
             }
             var x = leadingInset
             var previous: pid_t?
             var slots: [Slot] = []
-            for (w, set) in zip(windows, sets) {
+            for i in included {
+                let w = windows[i]
                 if let p = previous, p != w.pid { x += groupGap }
-                let width = set.icons.count > 1 ? tabSlotWidth(set.icons.count) : slot
-                if x + width > limit + 0.5 {
-                    Log.info("render", "display \(display): \(windows.count - slots.count) icons don't fit and are left out")
-                    break
-                }
-                slots.append(Slot(info: w, frame: NSRect(x: x, y: 0, width: width, height: view.bounds.height),
-                                  icons: set.icons, tabs: set.tabs, iconKey: set.key))
-                x += width
+                let wide = width(i)
+                slots.append(Slot(info: w, frame: NSRect(x: x, y: 0, width: wide, height: view.bounds.height),
+                                  icons: sets[i].icons, tabs: sets[i].tabs, moreTabs: sets[i].more, places: sets[i].places,
+                                  iconKey: sets[i].key))
+                x += wide
                 previous = w.pid
             }
-            if view.update(slots: slots, front: front, slide: slides[display] ?? 0) {
-                Log.debug("render", "display \(display): desktop switch, icons slide \(slides[display] == 1 ? "left" : "right")")
+            let left = windows.indices.filter { !included.contains($0) }.map { windows[$0] }
+            var chip = left.isEmpty ? nil : (count: left.count, frame: NSRect(x: x + overflowGap, y: 0, width: overflowWidth, height: view.bounds.height))
+            let slide = slides[display] ?? 0
+            if slide == 0, now > noHoldUntil, now &- spaceChangedAt > 1_500_000_000, pointerIsOn(view),
+               let held = hold(slots, over: view.slots) {
+                if !holding.contains(display) { Log.debug("render", "display \(display): the pointer is on the bar, changes that move icons wait") }
+                holding.insert(display)
+                slots = held
+                chip = view.overflow
+            } else {
+                holding.remove(display)
+                if left.count != overflowed[display]?.count ?? 0 {
+                    Log.info("render", "display \(display): \(left.count) windows don't fit and are in the + list")
+                }
+                overflowed[display] = left
+            }
+            if view.update(slots: slots, front: front, overflow: chip, slide: slide) {
+                Log.debug("render", "display \(display): desktop switch, icons slide \(slide == 1 ? "left" : "right")")
             }
         }
         if let id = hoveredID, !ordered.contains(where: { $0.id == id }) { hideTooltip(now: true) }
     }
 
-    /// A browser window's site icons when known, else its app's icon.
-    private func iconSet(for w: WinInfo) -> (icons: [NSImage], tabs: Bool, key: String) {
-        if let tabs = tabIcons[w.id], !tabs.isEmpty {
-            return (tabs.map { $0?.image ?? icon(for: w) }, true, "tabs:" + tabs.map { "\($0?.id ?? 0)" }.joined(separator: ","))
+    /// The pointer is on this display's bar (and the bar is showing).
+    private func pointerIsOn(_ view: StripView) -> Bool {
+        guard let window = view.window, window.alphaValue > 0, !window.ignoresMouseEvents else { return false }
+        return window.frame.contains(NSEvent.mouseLocation)
+    }
+
+    /// When `new` would move an icon of `old`, the old layout with the new
+    /// contents where they fit in place: a window that closed leaves a gap,
+    /// a new one waits, a pill that would change width keeps its old icons.
+    /// Nil when nothing moves, so the new layout can show at once.
+    private func hold(_ new: [Slot], over old: [Slot]) -> [Slot]? {
+        guard !old.isEmpty else { return nil }
+        let oldFrames = Dictionary(old.map { ($0.info.id, $0.frame) }, uniquingKeysWith: { a, _ in a })
+        let byID = Dictionary(new.map { ($0.info.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let moves = new.contains { oldFrames[$0.info.id] != $0.frame } || old.contains { byID[$0.info.id] == nil }
+        guard moves else { return nil }
+        return old.compactMap { o in
+            guard let n = byID[o.info.id] else { return nil }
+            let fits = n.frame.width == o.frame.width
+            let source = fits ? n : o
+            return Slot(info: n.info, frame: o.frame, icons: source.icons, tabs: source.tabs, moreTabs: source.moreTabs,
+                        places: source.places, iconKey: source.iconKey)
         }
-        return ([icon(for: w)], false, "app")
+    }
+
+    /// The pointer left a bar that holds an older layout: the newer one
+    /// shows 0.3 s later, if it hasn't come back.
+    func pointerLeft(_ view: StripView) {
+        guard !holding.isEmpty else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.releaseHeldLayout() }
+    }
+
+    private func releaseHeldLayout() {
+        guard !holding.isEmpty, !views.contains(where: { holding.contains($0.key) && pointerIsOn($0.value) }) else { return }
+        lastSignature = ""
+        Activity.run("apply(release)") { applyList("release") }
+    }
+
+    private struct IconSet {
+        var icons: [NSImage]
+        var tabs: [TabRef]
+        /// Tabs no icon stands for, shown as "+5".
+        var more: Int
+        /// The pill's places; 0 for an app icon.
+        var places: Int
+        var key: String
+    }
+
+    /// A browser window's site icons in a pill of `places` places: every
+    /// site when they fit, else the first sites in tab order (the active
+    /// tab's always among them) and a "+5" in the last place. With one
+    /// place, the active tab's site alone. Anything else gets its window's
+    /// icon.
+    private func iconSet(for w: WinInfo, tabs t: TabIcons?, places: Int) -> IconSet {
+        guard let t, places > 0 else {
+            let document = facts[w.id]?.document
+            return IconSet(icons: [windowIcon(for: w, document: document)], tabs: [], more: 0, places: 0, key: "app:" + (document ?? ""))
+        }
+        let groups = t.groups
+        var shown = Array(groups.indices)
+        if groups.count > places {
+            shown = Array(groups.indices.prefix(max(1, places - 1)))
+            if let a = groups.firstIndex(where: \.active), !shown.contains(a) {
+                shown[shown.count - 1] = a
+            }
+        }
+        let more = places > 1 && groups.count > places ? t.tabs.count - shown.reduce(0) { $0 + groups[$1].tabs.count } : 0
+        let key = "tabs:" + shown.map { i -> String in
+            let g = groups[i]
+            return "\(g.icon?.id ?? 0)x\(g.tabs.count)@\(g.target)\(g.active ? "*" : "")"
+        }.joined(separator: ",") + "+\(more)/\(places)"
+        return IconSet(icons: shown.map { groups[$0].icon?.image ?? icon(for: w) },
+                       tabs: shown.map { TabRef(index: groups[$0].target, active: groups[$0].active, count: groups[$0].tabs.count) },
+                       more: more, places: places, key: key)
+    }
+
+    /// The icon of the file or folder a window shows, with its app's icon
+    /// as a small badge, as the Dock draws a minimised document; else the
+    /// app's icon.
+    private func windowIcon(for w: WinInfo, document: String?) -> NSImage {
+        guard let document else { return icon(for: w) }
+        let key = w.appKey + "|" + document
+        if let cached = documentIcons[key] { return cached }
+        let file = NSWorkspace.shared.icon(forFile: document)
+        let app = icon(for: w)
+        let image = NSImage(size: NSSize(width: iconSize, height: iconSize), flipped: false) { rect in
+            file.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+            app.draw(in: NSRect(x: rect.maxX - 10, y: rect.minY, width: 10, height: 10), from: .zero, operation: .sourceOver, fraction: 1)
+            return true
+        }
+        if documentIcons.count > 64 { documentIcons = [:] }
+        documentIcons[key] = image
+        return image
     }
 
     private func icon(for w: WinInfo) -> NSImage {
@@ -1090,10 +1549,10 @@ final class Controller: NSObject, StripViewDelegate {
             tabStale.remove(cg.id)
             tabAttempts[cg.id] = nil
             let icons = matches[0].icons
-            if tabIcons[cg.id].map({ $0.map { $0?.id } }) != icons.map({ $0?.id }) {
-                tabIcons[cg.id] = icons
-                changed += 1
-            }
+            // Titles alone (a page that ticks) are kept for the tooltip
+            // without counting as a change.
+            if tabIcons[cg.id]?.key != icons.key { changed += 1 }
+            tabIcons[cg.id] = icons
         }
         Log.debug("tabs", "pid \(pid): \(matched) windows on screen matched, \(changed) changed")
         if changed > 0 {
@@ -1103,7 +1562,7 @@ final class Controller: NSObject, StripViewDelegate {
         return changed
     }
 
-    /// Reading tabs was turned off: back to the app icon.
+    /// Reading tabs isn't allowed: back to the app icon.
     private func dropTabIcons(of pid: pid_t) {
         let ids = Set(lastList.filter { $0.pid == pid }.map(\.id))
         guard tabIcons.keys.contains(where: ids.contains) else { return }
@@ -1114,34 +1573,122 @@ final class Controller: NSObject, StripViewDelegate {
 
     // MARK: - Hover and tooltip
 
-    func hoverChanged(to slot: Slot?, in view: StripView) {
-        guard let slot else {
+    /// The first tooltip waits 0.3 s for the pointer to rest, so passing over
+    /// the bar doesn't flash labels over the windows below; moving on from
+    /// one icon to the next shows the next at once. A window picture is
+    /// asked for straight away, so it is usually there when the tooltip is.
+    func hoverChanged(to target: Target?, in view: StripView) {
+        showWork?.cancel()
+        showWork = nil
+        hoveredTarget = target
+        guard let target, !revealed else {
             hoveredID = nil
             hideTooltip(now: false)
             return
         }
         hideWork?.cancel()
-        hoveredID = slot.info.id
         minute.hovers += 1
-        let start = uptimeNs()
-        showTooltip(slot, in: view, title: facts[slot.info.id]?.title)
-        Log.debug("hover", "#\(slot.info.id) \(slot.info.appName) tooltip in \(ms(msSince(start)))")
-        let cached = facts[slot.info.id]?.title
-        axWorker.title(of: slot.info.id, pid: slot.info.pid) { [weak self, weak view] title in
-            guard let self, let view, self.hoveredID == slot.info.id, title != cached else { return }
-            self.facts[slot.info.id]?.title = title
-            self.showTooltip(slot, in: view, title: title)
+        var slot: Slot?
+        if case .window(let id, _) = target, let s = view.slot(id) {
+            slot = s
+            hoveredID = id
+            if s.info.parked == nil, let size = previewSize(for: s) {
+                let scale = view.window?.backingScaleFactor ?? 2
+                previewer.capture(id, size: size, scale: scale) { [weak self] image in
+                    self?.tooltip.setPreview(image, for: .window(id, part: nil))
+                }
+            }
+        } else {
+            hoveredID = nil
+        }
+        if tooltip.isVisible || msSince(tooltip.hiddenAt) < 500 {
+            showTooltip(target, in: view)
+        } else {
+            let work = DispatchWorkItem { [weak self, weak view] in
+                guard let self, let view, self.hoveredTarget == target else { return }
+                self.showTooltip(target, in: view)
+            }
+            showWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        }
+        guard let slot else { return }
+        Log.debug("hover", "#\(slot.info.id) \(slot.info.appName)")
+        let id = slot.info.id
+        let cached = facts[id]?.title
+        axWorker.title(of: id, pid: slot.info.pid) { [weak self, weak view] title in
+            guard let self, let view, self.hoveredID == id, title != cached else { return }
+            self.facts[id]?.title = title
+            if let current = self.hoveredTarget, self.tooltip.target == current { self.showTooltip(current, in: view) }
         }
     }
 
-    private func showTooltip(_ slot: Slot, in view: StripView, title: String?) {
-        guard let window = view.window else { return }
-        let anchor = window.convertToScreen(view.convert(slot.frame, to: nil))
-        let name = slot.info.appName
-        let text = (title ?? "").isEmpty || title == name ? name : "\(name) · \(title!)"
-        tooltip.show(text, for: slot.info.id, below: anchor)
+    private func showTooltip(_ target: Target, in view: StripView) {
+        guard let window = view.window, !revealed else { return }
+        switch target {
+        case .overflow:
+            guard let o = view.overflow else { return }
+            let anchor = window.convertToScreen(view.convert(o.frame, to: nil))
+            tooltip.show(o.count == 1 ? "1 more window" : "\(o.count) more windows", for: target, below: anchor, preview: nil, image: nil, icon: nil)
+        case .window(let id, let part):
+            guard let slot = view.slot(id) else { return }
+            // Under the hovered site icon in a browser pill, else under the slot.
+            var rect = slot.frame
+            if slot.hasParts, let part, part < slot.partRects.count {
+                let r = slot.partRects[part]
+                rect = NSRect(x: r.minX - 3, y: slot.frame.minY, width: r.width + 6, height: slot.frame.height)
+            }
+            let anchor = window.convertToScreen(view.convert(rect, to: nil))
+            let size = previewSize(for: slot)
+            tooltip.show(label(for: slot, part: part, appName: !slot.isTabs), for: target, below: anchor, preview: size,
+                         image: size == nil ? nil : previewer.cached(id), icon: icon(for: slot.info))
+        }
         writeState()
     }
+
+    /// "App · window title", or the hovered tab's title for a site icon,
+    /// with "minimised" or "hidden" for a faded icon. The tooltip of a site
+    /// icon leaves out the browser's name (`appName` false); VoiceOver
+    /// keeps it.
+    private func label(for slot: Slot, part: Int?, appName: Bool = true) -> String {
+        let id = slot.info.id
+        let name = slot.info.appName
+        if let part, part == slot.morePart {
+            let more = slot.moreTabs == 1 ? "1 more tab" : "\(slot.moreTabs) more tabs"
+            return appName ? "\(name) · \(more)" : more
+        }
+        var title = facts[id]?.title
+        if let part, part < slot.tabs.count, let t = tabIcons[id] {
+            // One tab: its title. Several: the site and how many.
+            let ref = slot.tabs[part]
+            if ref.count > 1, let group = t.groups.first(where: { $0.tabs.contains(ref.index) }) {
+                let site = t.entry(group.tabs[0])?.site
+                title = site.map { "\($0) · \(group.tabs.count) tabs" } ?? "\(group.tabs.count) tabs"
+            } else {
+                title = t.entry(ref.index)?.title
+            }
+        }
+        var text = (title ?? "").isEmpty || title == name ? name : "\(name) · \(title!)"
+        if !appName, let title, !title.isEmpty { text = title }
+        switch slot.info.parked {
+        case .minimized?: text += " (minimised)"
+        case .hidden?: text += " (hidden)"
+        case nil: break
+        }
+        return text
+    }
+
+    /// The size of a window picture for this icon, or nil for none: none for
+    /// browser windows (their site icons tell them apart), nor for a faded
+    /// window without an earlier picture (a minimised one can't be taken).
+    private func previewSize(for slot: Slot) -> NSSize? {
+        guard Setting.previews.isOn, previewsAllowed, !slot.isTabs else { return nil }
+        let id = slot.info.id
+        if slot.info.parked != nil, previewer.cached(id) == nil { return nil }
+        guard let frame = lastList.first(where: { $0.id == id })?.frame ?? parkedList.first(where: { $0.id == id })?.frame else { return nil }
+        return Previewer.size(for: frame)
+    }
+
+    func accessibilityLabel(for slot: Slot, part: Int?) -> String { label(for: slot, part: part) }
 
     private func hideTooltip(now: Bool) {
         hideWork?.cancel()
@@ -1151,7 +1698,7 @@ final class Controller: NSObject, StripViewDelegate {
             return
         }
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.hoveredID == nil else { return }
+            guard let self, self.hoveredTarget == nil else { return }
             self.tooltip.hide()
             self.writeState()
         }
@@ -1161,8 +1708,44 @@ final class Controller: NSObject, StripViewDelegate {
 
     // MARK: - Clicks
 
-    func clicked(_ slot: Slot, in view: StripView) {
-        let w = slot.info
+    /// The press brings the window forward at once; the tab switch a site
+    /// icon asks for waits for the release (`released`), so dragging a pill
+    /// by one of its icons doesn't change tabs.
+    func clicked(_ slot: Slot, part: Int?, in view: StripView) {
+        pendingTab = nil
+        if let part, part == slot.morePart {
+            showTabMenu(for: slot, in: view)
+            return
+        }
+        if let part, part < slot.tabs.count, slot.info.parked == nil, let t = tabIcons[slot.info.id], let window = t.window,
+           let group = t.groups.first(where: { $0.tabs.contains(slot.tabs[part].index) }) {
+            // Another site's icon: its tab. The active tab's site, on the
+            // front window: that site's next tab, round and round.
+            var tab: Int?
+            if !group.active {
+                tab = group.target
+            } else if slot.info.id == view.frontID, group.tabs.count > 1,
+                      let active = t.tabs.first(where: \.active)?.tab, let i = group.tabs.firstIndex(of: active) {
+                tab = group.tabs[(i + 1) % group.tabs.count]
+            }
+            if let tab { pendingTab = (slot.info.id, slot.info.pid, window, tab) }
+        }
+        bringForward(slot.info)
+    }
+
+    func released(_ slot: Slot, part: Int?, in view: StripView) {
+        guard let p = pendingTab, p.id == slot.info.id else { return }
+        pendingTab = nil
+        tabReader.activate(pid: p.pid, window: p.window, tab: p.tab)
+    }
+
+    /// Brings one window to the front: from the Dock or a hidden app first,
+    /// when it is faded.
+    private func bringForward(_ w: WinInfo) {
+        if let parked = w.parked {
+            restore(w, parked)
+            return
+        }
         let start = uptimeNs()
         minute.clicks += 1
         optimistic = (w.id, start + 900_000_000)
@@ -1192,6 +1775,319 @@ final class Controller: NSObject, StripViewDelegate {
             guard seq == self.clickSeq else { return }
             self.verifyRaise(w, start: start, attempt: 1, seq: seq)
         }
+    }
+
+    /// A faded window: out of the Dock, or its app unhidden, then in front.
+    private func restore(_ w: WinInfo, _ kind: Parked) {
+        let start = uptimeNs()
+        minute.clicks += 1
+        optimistic = (w.id, start + 1_500_000_000)
+        lastRaise = ["windowId": Int(w.id), "requestedAtUptimeNs": start, "result": "pending", "ms": 0.0]
+        clickSeq += 1
+        switch kind {
+        case .minimized:
+            axWorker.restore(w.id, pid: w.pid) { outcome in
+                Log.info("raise", "#\(w.id) \(w.appName): \(outcome?.summary ?? "skipped, a newer click came first")")
+            }
+        case .hidden:
+            NSRunningApplication(processIdentifier: w.pid)?.unhide()
+            // Unhiding brings the app's windows back; then this one goes in front.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                axWorker.raise(w.id, pid: w.pid) { outcome in
+                    Log.info("raise", "#\(w.id) \(w.appName): unhid, \(outcome?.summary ?? "skipped")")
+                }
+            }
+        }
+        schedule("restore", Controller.settleDelays + [1.0])
+        requestParked("restore")
+    }
+
+    // MARK: - Menus
+
+    /// The windows the bar has no room for, in a menu below the "+N" button.
+    func overflowClicked(in view: StripView) {
+        showWork?.cancel()
+        hideTooltip(now: true)
+        guard let o = view.overflow, let windows = overflowed[view.display], !windows.isEmpty else { return }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for w in windows {
+            let item = menuItem(menuTitle(for: w), #selector(menuBringForward(_:)), w)
+            item.image = menuImage(icon(for: w))
+            item.state = w.id == view.frontID ? .on : .off
+            menu.addItem(item)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: o.frame.minX, y: -4), in: view)
+        view.followPointer()
+    }
+
+    /// Right-click (or Control-click) on an icon: what can be done to that
+    /// window and its app, then the bar's own settings. On the bar's empty
+    /// part: the settings.
+    func menuRequested(for slot: Slot?, part: Int?, in view: StripView) {
+        showWork?.cancel()
+        hideTooltip(now: true)
+        let menu: NSMenu
+        if let slot {
+            let w = slot.info
+            menu = NSMenu()
+            menu.autoenablesItems = false
+            let header = NSMenuItem(title: label(for: slot, part: part), action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+            menu.addItem(.separator())
+            switch w.parked {
+            case .minimized?:
+                menu.addItem(menuItem("Restore Window", #selector(menuBringForward(_:)), w))
+                menu.addItem(menuItem("Close Window", #selector(menuClose(_:)), w))
+            case .hidden?:
+                menu.addItem(menuItem("Show \(w.appName)", #selector(menuBringForward(_:)), w))
+            case nil:
+                menu.addItem(menuItem("Bring to Front", #selector(menuBringForward(_:)), w))
+                if Setting.siteIcons.isOn, let tabs = tabMenu(for: w) {
+                    let item = NSMenuItem(title: "Tabs", action: nil, keyEquivalent: "")
+                    item.submenu = tabs
+                    menu.addItem(item)
+                }
+                menu.addItem(menuItem("Minimise Window", #selector(menuMinimize(_:)), w))
+                menu.addItem(menuItem("Close Window", #selector(menuClose(_:)), w))
+                menu.addItem(.separator())
+                menu.addItem(menuItem("Hide \(w.appName)", #selector(menuHide(_:)), w))
+            }
+            menu.addItem(menuItem("Quit \(w.appName)", #selector(menuQuit(_:)), w))
+            menu.addItem(.separator())
+            let settings = NSMenuItem(title: "WindowStrip", action: nil, keyEquivalent: "")
+            settings.submenu = settingsMenu()
+            menu.addItem(settings)
+        } else {
+            menu = settingsMenu()
+        }
+        let pointer = view.window.map { view.convert($0.mouseLocationOutsideOfEventStream, from: nil) } ?? .zero
+        menu.popUp(positioning: nil, at: NSPoint(x: pointer.x, y: -4), in: view)
+        view.followPointer()
+    }
+
+    private func settingsMenu() -> NSMenu {
+        let menu = NSMenu(title: "WindowStrip")
+        menu.autoenablesItems = false
+        for line in ["Hold ⌥⌘ to See the Menu Bar", "Or Click the Bar's Empty Part"] {
+            let hint = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+            hint.isEnabled = false
+            menu.addItem(hint)
+        }
+        menu.addItem(.separator())
+        for setting in Setting.allCases {
+            var title = setting.title
+            if setting == .previews, !previewsAllowed { title += " (needs Screen Recording)" }
+            let item = NSMenuItem(title: title, action: #selector(toggleSetting(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = setting.rawValue
+            item.state = setting.isOn ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        for (title, action) in [("Open the Log", #selector(openLog)), ("Restart WindowStrip", #selector(restartSelf)), ("Quit WindowStrip", #selector(quitSelf))] {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    /// Every tab of a browser window, below its "+5", to switch to.
+    private func showTabMenu(for slot: Slot, in view: StripView) {
+        showWork?.cancel()
+        hideTooltip(now: true)
+        guard let menu = tabMenu(for: slot.info), let part = slot.morePart else { return }
+        let rect = slot.partRects[part]
+        menu.popUp(positioning: nil, at: NSPoint(x: rect.minX - 4, y: -4), in: view)
+        view.followPointer()
+    }
+
+    /// A browser window's tabs in tab order, with their site icons and the
+    /// active one ticked.
+    private func tabMenu(for w: WinInfo) -> NSMenu? {
+        guard let t = tabIcons[w.id], !t.tabs.isEmpty, let window = t.window else { return nil }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for e in t.tabs {
+            var title = e.title.isEmpty ? (e.site ?? "Untitled") : e.title
+            if title.count > 80 { title = String(title.prefix(79)) + "…" }
+            let item = NSMenuItem(title: title, action: #selector(menuOpenTab(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = MenuTab(w, window: window, tab: e.tab, active: e.active)
+            item.image = menuImage(e.icon?.image ?? icon(for: w))
+            item.state = e.active ? .on : .off
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    private final class MenuTab: NSObject {
+        let info: WinInfo
+        let window: NSAppleEventDescriptor
+        let tab: Int
+        let active: Bool
+        init(_ info: WinInfo, window: NSAppleEventDescriptor, tab: Int, active: Bool) {
+            self.info = info; self.window = window; self.tab = tab; self.active = active
+        }
+    }
+
+    @objc private func menuOpenTab(_ item: NSMenuItem) {
+        guard let m = item.representedObject as? MenuTab else { return }
+        if !m.active { tabReader.activate(pid: m.info.pid, window: m.window, tab: m.tab) }
+        views.values.forEach { $0.setFront(m.info.id) }
+        bringForward(m.info)
+    }
+
+    /// Menu items draw their image at its own size: 16 pt.
+    private func menuImage(_ image: NSImage) -> NSImage {
+        let side: CGFloat = 16
+        return NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+            return true
+        }
+    }
+
+    private final class MenuWindow: NSObject {
+        let info: WinInfo
+        init(_ info: WinInfo) { self.info = info }
+    }
+
+    private func menuItem(_ title: String, _ action: Selector, _ w: WinInfo) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = self
+        item.representedObject = MenuWindow(w)
+        return item
+    }
+
+    private func menuTitle(for w: WinInfo) -> String {
+        let title = facts[w.id]?.title ?? ""
+        var text = title.isEmpty || title == w.appName ? w.appName : "\(w.appName) · \(title)"
+        if text.count > 80 { text = String(text.prefix(79)) + "…" }
+        switch w.parked {
+        case .minimized?: text += " (minimised)"
+        case .hidden?: text += " (hidden)"
+        case nil: break
+        }
+        return text
+    }
+
+    private func window(of item: NSMenuItem) -> WinInfo? { (item.representedObject as? MenuWindow)?.info }
+
+    @objc private func menuBringForward(_ item: NSMenuItem) {
+        guard let w = window(of: item) else { return }
+        views.values.forEach { $0.setFront(w.id) }
+        bringForward(w)
+    }
+
+    @objc private func menuClose(_ item: NSMenuItem) {
+        guard let w = window(of: item) else { return }
+        axWorker.close(w.id, pid: w.pid)
+    }
+
+    @objc private func menuMinimize(_ item: NSMenuItem) {
+        guard let w = window(of: item) else { return }
+        axWorker.minimize(w.id, pid: w.pid)
+    }
+
+    @objc private func menuHide(_ item: NSMenuItem) {
+        guard let w = window(of: item) else { return }
+        NSRunningApplication(processIdentifier: w.pid)?.hide()
+    }
+
+    @objc private func menuQuit(_ item: NSMenuItem) {
+        guard let w = window(of: item) else { return }
+        // Asks the app to quit, as Quit in its menu does: it can still ask
+        // to save changes.
+        NSRunningApplication(processIdentifier: w.pid)?.terminate()
+    }
+
+    @objc private func toggleSetting(_ item: NSMenuItem) {
+        guard let name = item.representedObject as? String, let setting = Setting(rawValue: name) else { return }
+        let on = !setting.isOn
+        setting.set(on)
+        Log.info("settings", "\(setting.rawValue) is now \(on ? "on" : "off")")
+        noHoldUntil = uptimeNs() + 1_000_000_000
+        switch setting {
+        case .showParked:
+            requestParked("setting")
+        case .siteIcons:
+            if on { tabTried = [] }
+        case .previews:
+            if on, !previewsAllowed {
+                _ = CGRequestScreenCaptureAccess()
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        case .allDisplays:
+            buildPanels()
+        }
+        lastSignature = ""
+        refresh("setting")
+    }
+
+    @objc private func openLog() {
+        NSWorkspace.shared.open(Log.fileURL)
+    }
+
+    /// Started by its login agent (KeepAlive), WindowStrip is restarted and
+    /// stopped through launchd, which would otherwise start it again.
+    private var launchdLabel: String? {
+        ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] == "dev.windowstrip" ? "gui/\(getuid())/dev.windowstrip" : nil
+    }
+
+    @objc private func restartSelf() {
+        Log.info("stop", "restart from the menu")
+        Log.flush()
+        if let label = launchdLabel {
+            runLaunchctl(["kickstart", "-k", label])
+        } else {
+            let config = NSWorkspace.OpenConfiguration()
+            config.createsNewApplicationInstance = true
+            NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: config) { _, _ in
+                DispatchQueue.main.async { exit(0) }
+            }
+        }
+    }
+
+    @objc private func quitSelf() {
+        Log.info("stop", "quit from the menu (until the next login)")
+        Log.flush()
+        if let label = launchdLabel { runLaunchctl(["bootout", label]) } else { exit(0) }
+    }
+
+    private func runLaunchctl(_ arguments: [String]) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = arguments
+        do { try p.run() } catch { Log.info("stop", "launchctl failed: \(error.localizedDescription)"); exit(0) }
+    }
+
+    /// An icon dragged along the bar: its app moves before `other` (or after
+    /// the bar's last app), and the order is kept.
+    func moveApp(_ key: String, before other: String?, in view: StripView) {
+        guard let from = appOrder.firstIndex(of: key) else { return }
+        var keys: [String] = []
+        for s in view.slots where keys.last != s.info.appKey { keys.append(s.info.appKey) }
+        appOrder.remove(at: from)
+        let to: Int
+        if let other, let i = appOrder.firstIndex(of: other) {
+            to = i
+        } else if let last = keys.last(where: { $0 != key }), let i = appOrder.firstIndex(of: last) {
+            to = i + 1
+        } else {
+            to = appOrder.count
+        }
+        appOrder.insert(key, at: to)
+        appRank = [:]
+        for (i, k) in appOrder.enumerated() { appRank[k] = i }
+        UserDefaults.standard.set(appOrder, forKey: "appOrder")
+        Log.info("order", "an app was dragged to a new place on the bar")
+        noHoldUntil = uptimeNs() + 1_000_000_000
+        lastSignature = ""
+        refresh("reorder")
     }
 
     /// A raise can put its window in front after a newer click: when its app
@@ -1314,17 +2210,25 @@ final class Controller: NSObject, StripViewDelegate {
         var panelList: [[String: Any]] = []
         for (display, view) in views {
             guard let panel = panels[display] else { continue }
-            let buttons: [[String: Any]] = view.slots.map { slot in
+            // "buttons" are the windows on show; minimised and hidden ones,
+            // drawn faded, are listed under "parked".
+            func entry(_ slot: Slot) -> [String: Any] {
                 let screen = panel.convertToScreen(view.convert(slot.frame, to: nil))
-                return ["windowId": Int(slot.info.id), "pid": Int(slot.info.pid), "app": slot.info.appName,
-                        "tabIcons": slot.tabs ? slot.icons.count : 0,
-                        "front": slot.info.id == view.frontID, "hovered": slot.info.id == view.hoveredID,
-                        "frame": json(cgRect(fromAppKit: screen))]
+                var e: [String: Any] = ["windowId": Int(slot.info.id), "pid": Int(slot.info.pid), "app": slot.info.appName,
+                                        "tabIcons": slot.isTabs ? slot.icons.count : 0, "moreTabs": slot.moreTabs,
+                                        "front": slot.info.id == view.frontID && slot.info.parked == nil,
+                                        "hovered": slot.info.id == view.hoveredID,
+                                        "frame": json(cgRect(fromAppKit: screen))]
+                if let parked = slot.info.parked { e["parked"] = parked.rawValue }
+                return e
             }
             panelList.append(["display": Int(display), "windowNumber": panel.windowNumber, "level": panel.level.rawValue,
                               "hiddenForFullScreen": hiddenForFullScreen.contains(display),
                               "frame": json(cgRect(fromAppKit: panel.frame)),
-                              "iconAreaMaxX": Double(caps[display] ?? panel.frame.width), "buttons": buttons])
+                              "iconAreaMaxX": Double(caps[display] ?? panel.frame.width),
+                              "buttons": view.slots.filter { $0.info.parked == nil }.map(entry),
+                              "parked": view.slots.filter { $0.info.parked != nil }.map(entry),
+                              "overflow": view.overflow?.count ?? 0])
         }
         var tip: [String: Any] = ["visible": tooltip.isVisible, "chars": tooltip.text.count]
         if tooltip.isVisible, let id = tooltip.windowID {
@@ -1335,7 +2239,7 @@ final class Controller: NSObject, StripViewDelegate {
         StateFile.write([
             "version": 2, "engine": "events", "seq": stateSeq, "pid": Int(ownPid),
             "writtenAtUptimeNs": uptimeNs(), "trusted": trusted, "windowServerRaise": Raiser.hasWindowServerCalls,
-            "panels": panelList, "tooltip": tip, "desktopRepairs": desktopRepairs,
+            "panels": panelList, "tooltip": tip, "desktopRepairs": desktopRepairs, "menusShown": revealed,
             "neighbours": neighbours.map { ["windowId": Int($0.win.id), "owner": $0.win.owner, "pid": Int($0.win.pid),
                                             "layer": $0.win.layer, "frame": json($0.win.frame), "closed": $0.closed] as [String: Any] },
             "lastRaise": lastRaise, "recentRefreshMs": refreshTimes.values,

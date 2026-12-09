@@ -209,8 +209,9 @@ extension Harness {
     // MARK: - T20 resting pointer
 
     /// T20: the pointer rests on C's icon (test app 2) while test app 1 opens
-    /// B, which shifts the icons under it. The hover, the tooltip and a click
-    /// without moving must all follow the icon now under the pointer.
+    /// B, which would shift the icons under it. Nothing moves while the
+    /// pointer is on the bar: C stays under it, hovered, with its tooltip,
+    /// and a click without moving raises C. B shows once the pointer leaves.
     func t20() throws -> Outcome {
         let app1 = try app("app1")
         _ = try ensure("A", in: app1, shown: true)
@@ -225,33 +226,35 @@ extension Harness {
         guard settle(after: 0, timeoutMs: 1500, pokeEveryMs: nil, { $0.tipShows(c.number) }) != nil else {
             return .fail("setup: resting on C never showed its tooltip (\(reader.latest?.tipText ?? "?"))")
         }
+        guard let before = reader.read(), let cBefore = before.buttons.first(where: { $0.windowId == c.number }) else {
+            return .fail("setup: no icon for C")
+        }
         let b = try open("B", in: app1)
-        guard settle(after: b.openedAt, timeoutMs: 2000, pokeEveryMs: nil, { $0.has(b.number) }) != nil else {
-            return .fail("B never appeared")
-        }
-        sleepMs(150)
+        // Long enough for B to have shown, were the bar not holding still.
+        sleepMs(1000)
         guard let s = reader.read() else { return .fail("no state") }
-        guard let under = s.buttons.first(where: { $0.frame.rect.insetBy(dx: -0.01, dy: -0.01).contains(p) }) else {
-            return .inconclusive("no icon under the pointer after the shift \(barText(s))")
-        }
         var problems: [String] = []
-        let shifted = under.windowId != c.number
-        if under.hovered != true { problems.append("#\(under.windowId) is under the pointer but not marked hovered") }
-        if s.buttons.contains(where: { $0.hovered == true && $0.windowId != under.windowId }) { problems.append("another icon is marked hovered") }
-        if !s.tipShows(under.windowId) { problems.append("tooltip is \(s.tipText), pointer is over #\(under.windowId)") }
+        if s.has(b.number) { problems.append("B appeared while the pointer rested on the bar") }
+        guard let cNow = s.buttons.first(where: { $0.windowId == c.number }) else { return .fail("C's icon went away \(barText(s))") }
+        if abs(cNow.frame.x - cBefore.frame.x) > 0.5 { problems.append("C's icon moved \(trim(cNow.frame.x - cBefore.frame.x)) pt under the pointer") }
+        if cNow.hovered != true { problems.append("C is under the pointer but not marked hovered") }
+        if !s.tipShows(c.number) { problems.append("tooltip is \(s.tipText), pointer is over C") }
 
-        // A click without moving raises the window under the pointer.
-        guard testPids.contains(under.pid) else { return .inconclusive("the icon under the pointer is not a test app's") }
+        // A click without moving raises C.
         if case .element(let pid, _) = axHitTest(p), pid != s.pid { return .inconclusive("WindowStrip is not on top at the pointer") }
         let downAt = nowNs()
         Mouse.post(.leftMouseDown, at: p)
         sleepMs(30)
         Mouse.post(.leftMouseUp, at: p)
-        let seen = watch([Expect("raised", downAt, 400, .live { frontLayer0()?.id == under.windowId })])
-        if seen[0].latencyMs == nil { problems.append("the click did not bring #\(under.windowId) to the front (front is \(frontLayer0()?.label ?? "?"))") }
-        let detail = "icons \(shifted ? "shifted" : "did not shift"); under the pointer: \(tags([under.windowId]))"
-        let timing = seen[0].latencyMs.map { "raise \(msText($0))" }
-        return problems.isEmpty ? .pass(timing, detail) : .fail(problems.joined(separator: "; ") + " [\(detail)]")
+        let raised = watch([Expect("raised", downAt, 400, .live { frontLayer0()?.id == c.number })])
+        if raised[0].latencyMs == nil { problems.append("the click did not bring C to the front (front is \(frontLayer0()?.label ?? "?"))") }
+
+        // Leaving the bar lets B in.
+        let leftAt = moveAway()
+        let appear = watch([Expect("B appears", leftAt, 800, .state { $0.has(b.number) })])
+        if appear[0].latencyMs == nil { problems.append("B never appeared after the pointer left") }
+        let timing = "raise \(raised[0].latencyMs.map(msText) ?? "never"), B in \(appear[0].latencyMs.map(msText) ?? "never") after leaving"
+        return problems.isEmpty ? .pass(timing, "C held still under the pointer") : .fail(problems.joined(separator: "; ") + " [\(timing)]")
     }
 
     // MARK: - T21 hung app
@@ -287,8 +290,8 @@ extension Harness {
     // MARK: - T22 overflow
 
     /// T22: 26 windows on one desktop. Icons shrink to fit, never overlap each
-    /// other or the island, and the ones that can't fit are left out and
-    /// logged.
+    /// other or the island, and the ones that can't fit are counted on the
+    /// "+N" button, which also stays clear of the island, and logged.
     func t22() throws -> Outcome {
         let app1 = try app("app1")
         let logStart = log.size()
@@ -301,7 +304,7 @@ extension Harness {
         sleepMs(1200)
         guard let s = settle(after: opened.last!.openedAt, timeoutMs: 2000, { _ in true }) else { return .fail("no state after opening") }
         var problems: [String] = []
-        var shown = 0, slotWidth = 0.0
+        var shown = 0, slotWidth = 0.0, overflow = 0
         let mine = Set(opened.map(\.number))
         for panel in s.panels {
             let b = panel.buttons.sorted { $0.frame.x < $1.frame.x }
@@ -315,10 +318,19 @@ extension Harness {
             if let maxX = b.map({ $0.frame.rect.maxX }).max(), maxX > limit + 0.5 {
                 problems.append("icons reach x \(trim(maxX)), past the icon area's end \(trim(limit))")
             }
+            // The "+N" button: 4 pt gap, 30 pt wide, after the last icon.
+            let more = panel.overflow ?? 0
+            overflow += more
+            if more > 0, let maxX = b.map({ $0.frame.rect.maxX }).max(), maxX + 34 > limit + 0.5 {
+                problems.append("the +\(more) button reaches x \(trim(maxX + 34)), past the icon area's end \(trim(limit))")
+            }
         }
-        let leftOut = log.lines(since: logStart).parsed.contains { $0.tag == "render" && $0.message.contains("left out") }
-        if shown < 26 && !leftOut { problems.append("\(26 - shown) windows have no icon and no 'left out' log line") }
-        let detail = "\(shown) of 26 shown, narrowest slot \(trim(slotWidth)) pt\(leftOut ? ", some windows left out and logged" : "")"
+        let logged = log.lines(since: logStart).parsed.contains { $0.tag == "render" && $0.message.contains("in the + list") }
+        if shown < 26 {
+            if overflow < 26 - shown { problems.append("\(26 - shown) windows have no icon but the + button counts \(overflow)") }
+            if !logged { problems.append("\(26 - shown) windows have no icon and no '+ list' log line") }
+        }
+        let detail = "\(shown) of 26 shown, +\(overflow) on the button, narrowest slot \(trim(slotWidth)) pt"
         return problems.isEmpty ? .pass(nil, detail, ["shown": shown, "slot": slotWidth]) : .fail(problems.joined(separator: "; ") + " [\(detail)]")
     }
 

@@ -7,10 +7,11 @@ import Foundation
 import CoreGraphics
 
 final class WindowLister {
-    enum Kind: String { case onscreen, all }
+    enum Kind: String { case onscreen, parked, all }
 
     struct Reply {
-        /// `.onscreen`: every on-screen window, front to back.
+        /// `.onscreen`: every on-screen window, front to back. `.parked`:
+        /// off-screen windows of the desktops on show (`parkedWindows`).
         var windows: [CGWin] = []
         /// `.all`: every window id on every Space.
         var ids: Set<CGWindowID> = []
@@ -135,7 +136,7 @@ final class WindowLister {
         reply.positions = spaces.positions
         reply.leftOut = Int(fields[4]) ?? 0
         switch w.kind {
-        case .onscreen: reply.windows = WindowLister.parseWindows(fields[5])
+        case .onscreen, .parked: reply.windows = WindowLister.parseWindows(fields[5])
         case .all: reply.ids = Set(fields[5].split(separator: ",").compactMap { CGWindowID($0) })
         }
         DispatchQueue.main.async { w.done(reply) }
@@ -189,6 +190,8 @@ final class WindowLister {
                 reply.leftOut = windows.count - reply.windows.count
                 reply.fullScreen = spaces.fullScreen
                 reply.positions = spaces.positions
+            case .parked:
+                reply.windows = WindowLister.parseWindows(Substring(parkedWindows()))
             case .all:
                 let all = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] ?? []
                 reply.ids = Set(all.compactMap { $0[kCGWindowNumber as String] as? CGWindowID })

@@ -1,20 +1,24 @@
 // Site icons for browser windows: the strip shows up to three of a browser
-// window's tab icons (the active tab's first) in place of the browser's own
-// icon.
+// window's tab icons, in tab order, in place of the browser's own icon. A
+// click on one switches the window to that tab.
 //
 // Tabs come from the browser over Apple events, through the Chromium
 // scripting dictionary (Helium, Chrome, Brave, Edge, Chromium, Vivaldi): every
-// window's bounds, name, minimized flag, active tab index and tab URLs. macOS
-// asks the user once to allow this (Privacy & Security > Automation). Icons
-// come from the browser's own favicon database (the Favicons SQLite file in
-// each profile), opened read-only without taking a lock. Nothing goes over the
-// network, and no URL or title is ever logged.
+// window's id, bounds, name, minimized flag, active tab index, and its tabs'
+// URLs and titles. macOS asks the user once to allow this (Privacy & Security
+// > Automation). Icons come from the browser's own favicon database (the
+// Favicons SQLite file in each profile), opened read-only without taking a
+// lock. Nothing goes over the network, and no URL or title is ever logged:
+// titles stay in memory for the tooltip.
 
 import AppKit
 import SQLite3
 
 /// A browser window as the browser's scripting dictionary describes it.
 struct BrowserWindow {
+    /// The window's id, as the browser gives it (text or a number), to
+    /// address it when switching tabs.
+    let scriptID: NSAppleEventDescriptor?
     /// As the browser reports it; see `Controller.applyTabs` for matching.
     let bounds: CGRect
     let name: String
@@ -22,12 +26,49 @@ struct BrowserWindow {
     /// 1-based, as in AppleScript.
     let activeTab: Int
     let urls: [String]
+    let titles: [String]
 }
 
-/// One browser window's icons: up to three, the active tab's first. nil
-/// stands for the browser's own icon (an active tab with no site icon, such
-/// as a new tab page). Empty when no tab has a site icon.
-typealias TabIcons = [FaviconStore.Icon?]
+/// One of a browser window's tabs.
+struct TabEntry {
+    /// 1-based, as in AppleScript.
+    let tab: Int
+    let title: String
+    /// The page's host without "www.", for the tooltip; nil for the
+    /// browser's own pages (new tab, settings) and files.
+    let site: String?
+    /// nil for a page with no site icon.
+    let icon: FaviconStore.Icon?
+    let active: Bool
+}
+
+/// The tabs that share a site icon, which the bar draws as one icon with a
+/// count. The tabs without one (new tab pages, say) make one group too,
+/// drawn with the browser's icon.
+struct TabGroup {
+    let icon: FaviconStore.Icon?
+    /// 1-based tab numbers, in tab order.
+    let tabs: [Int]
+    let active: Bool
+    /// The tab a click on the icon opens: the active one if it is in this
+    /// group, else the group's first.
+    let target: Int
+}
+
+/// One browser window's tabs, and their groups in the order of each
+/// group's first tab. Empty when no tab has a site icon.
+struct TabIcons {
+    let window: NSAppleEventDescriptor?
+    let tabs: [TabEntry]
+    let groups: [TabGroup]
+
+    /// Changes when an icon, a group's size or the active tab does; not
+    /// when a title does.
+    var key: String { groups.map { "\($0.icon?.id ?? 0)x\($0.tabs.count)@\($0.target)\($0.active ? "*" : "")" }.joined(separator: ",") }
+    var isEmpty: Bool { groups.isEmpty }
+
+    func entry(_ tab: Int) -> TabEntry? { tab >= 1 && tab <= tabs.count ? tabs[tab - 1] : nil }
+}
 
 enum Browsers {
     /// Bundle id → profile folder under ~/Library/Application Support.
@@ -53,6 +94,31 @@ enum TabRead {
 final class TabReader {
     /// Utility QoS: icons are a nicety, never in the way of a click.
     private let queue = DispatchQueue(label: "dev.windowstrip.tabs", qos: .utility)
+    /// Tab switches from a click, so they never wait behind a read.
+    private let actions = DispatchQueue(label: "dev.windowstrip.tabs.switch", qos: .userInitiated)
+
+    /// Switches a browser window to one of its tabs (`set active tab index
+    /// of window id … to …`).
+    func activate(pid: pid_t, window: NSAppleEventDescriptor, tab: Int) {
+        actions.async {
+            let start = uptimeNs()
+            let target = NSAppleEventDescriptor(processIdentifier: pid)
+            let event = NSAppleEventDescriptor(eventClass: code("core"), eventID: code("setd"),
+                                               targetDescriptor: target,
+                                               returnID: AEReturnID(kAutoGenerateReturnID),
+                                               transactionID: AETransactionID(kAnyTransactionID))
+            let windowSpec = self.specifier("cwin", form: "ID  ", data: window, in: nil)
+            event.setParam(self.property("acTI", of: windowSpec), forKeyword: keyDirectObject)
+            event.setParam(NSAppleEventDescriptor(int32: Int32(tab)), forKeyword: code("data"))
+            do {
+                let options: NSAppleEventDescriptor.SendOptions = [.waitForReply, .neverInteract, .init(rawValue: 0x0002_0000)]
+                _ = try event.sendEvent(options: options, timeout: 1.0)
+                Log.info("tabs", "pid \(pid): switched to tab \(tab) in \(ms(msSince(start)))")
+            } catch {
+                Log.info("tabs", "pid \(pid): switching tabs failed (error \((error as NSError).code))")
+            }
+        }
+    }
     // Owned by `queue`.
     private var permission: [String: (allowed: Bool, at: UInt64)] = [:]
     private let favicons = FaviconStore()
@@ -72,7 +138,7 @@ final class TabReader {
             }
             let result = windows.map { (window: $0, icons: self.pick($0, root: root)) }
             let tabs = windows.reduce(0) { $0 + $1.urls.count }
-            let icons = result.reduce(0) { $0 + $1.icons.compactMap { $0 }.count }
+            let icons = result.reduce(0) { $0 + $1.icons.groups.filter { $0.icon != nil }.count }
             Log.debug("tabs", "\(bundleID): \(windows.count) windows, \(tabs) tabs, \(icons) site icons in \(ms(msSince(start)))")
             DispatchQueue.main.async { done(.windows(result)) }
         }
@@ -100,18 +166,21 @@ final class TabReader {
 
     // MARK: - Apple events (queue)
 
-    /// Five requests, each one round trip: bounds, names, minimized flags and
-    /// active tab indexes of every window, then the URLs of every tab.
+    /// Seven requests, each one round trip: ids, bounds, names, minimized
+    /// flags and active tab indexes of every window, then the URLs and
+    /// titles of every tab.
     private func windows(of target: NSAppleEventDescriptor, _ bundleID: String) -> [BrowserWindow]? {
         let all = every("cwin", in: nil)
-        guard let bounds = get(property("pbnd", of: all), from: target, bundleID),
+        guard let ids = get(property("ID  ", of: all), from: target, bundleID),
+              let bounds = get(property("pbnd", of: all), from: target, bundleID),
               let names = get(property("pnam", of: all), from: target, bundleID),
               let minimized = get(property("pmnd", of: all), from: target, bundleID),
               let active = get(property("acTI", of: all), from: target, bundleID),
-              let urls = get(property("URL ", of: every("CrTb", in: all)), from: target, bundleID) else { return nil }
-        let b = items(bounds), n = items(names), m = items(minimized), a = items(active), u = items(urls)
+              let urls = get(property("URL ", of: every("CrTb", in: all)), from: target, bundleID),
+              let titles = get(property("pnam", of: every("CrTb", in: all)), from: target, bundleID) else { return nil }
+        let i = items(ids), b = items(bounds), n = items(names), m = items(minimized), a = items(active), u = items(urls), t = items(titles)
         // A window opened or closed between the requests: read again next time.
-        guard b.count == n.count, b.count == m.count, b.count == a.count, b.count == u.count else { return nil }
+        guard b.count == i.count, b.count == n.count, b.count == m.count, b.count == a.count, b.count == u.count, b.count == t.count else { return nil }
         // With several windows, their order can change between the requests
         // (the user clicks another one), which would pair one window's tabs with
         // another's frame: the frames must come back the same way.
@@ -119,10 +188,13 @@ final class TabReader {
             guard let again = get(property("pbnd", of: all), from: target, bundleID),
                   items(again).map(rect) == b.map(rect) else { return nil }
         }
-        return b.indices.compactMap { i in
-            guard let r = rect(b[i]) else { return nil }
-            return BrowserWindow(bounds: r, name: n[i].stringValue ?? "", minimized: m[i].booleanValue,
-                                 activeTab: Int(a[i].int32Value), urls: items(u[i]).compactMap(\.stringValue))
+        return b.indices.compactMap { k in
+            guard let r = rect(b[k]) else { return nil }
+            let tabURLs = items(u[k]).map { $0.stringValue ?? "" }
+            var tabTitles = items(t[k]).map { $0.stringValue ?? "" }
+            if tabTitles.count != tabURLs.count { tabTitles = Array(repeating: "", count: tabURLs.count) }
+            return BrowserWindow(scriptID: i[k], bounds: r, name: n[k].stringValue ?? "", minimized: m[k].booleanValue,
+                                 activeTab: Int(a[k].int32Value), urls: tabURLs, titles: tabTitles)
         }
     }
 
@@ -192,23 +264,35 @@ final class TabReader {
 
     // MARK: - Picking icons (queue)
 
-    /// Up to three icons: the active tab's, then other tabs' in tab order,
-    /// each icon once (tabs of one site usually share it).
+    /// Every tab, and the tabs grouped by their site icon. Which groups the
+    /// bar shows, and how many, it decides from the room it has.
     private func pick(_ w: BrowserWindow, root: String) -> TabIcons {
-        guard !w.urls.isEmpty else { return [] }
-        let active = min(max(w.activeTab, 1), w.urls.count) - 1
-        var picked: TabIcons = []
-        var seen = Set<Int64>()
-        for i in [active] + w.urls.indices.filter({ $0 != active }) {
-            if let icon = favicons.icon(for: w.urls[i], root: root) {
-                guard seen.insert(icon.id).inserted else { continue }
-                picked.append(icon)
-            } else if i == active {
-                picked.append(nil)
-            }
-            if picked.count == 3 { break }
+        guard !w.urls.isEmpty else { return TabIcons(window: w.scriptID, tabs: [], groups: []) }
+        let active = min(max(w.activeTab, 1), w.urls.count)
+        var tabs: [TabEntry] = []
+        var order: [Int64] = []              // icon id, 0 for no icon
+        var members: [Int64: [Int]] = [:]
+        var icons: [Int64: FaviconStore.Icon] = [:]
+        for i in w.urls.indices {
+            let url = w.urls[i]
+            let icon = favicons.icon(for: url, root: root)
+            var host = URL(string: url)?.host
+            if let h = host, h.hasPrefix("www.") { host = String(h.dropFirst(4)) }
+            let web = FaviconStore.site(of: url) != nil
+            tabs.append(TabEntry(tab: i + 1, title: i < w.titles.count ? w.titles[i] : "", site: web ? host : nil,
+                                 icon: icon, active: i + 1 == active))
+            let id = icon?.id ?? 0
+            if members[id] == nil { order.append(id) }
+            members[id, default: []].append(i + 1)
+            if let icon { icons[id] = icon }
         }
-        return picked.contains { $0 != nil } ? picked : []
+        guard !icons.isEmpty else { return TabIcons(window: w.scriptID, tabs: tabs, groups: []) }
+        let groups = order.map { id -> TabGroup in
+            let list = members[id] ?? []
+            let hasActive = list.contains(active)
+            return TabGroup(icon: icons[id], tabs: list, active: hasActive, target: hasActive ? active : list[0])
+        }
+        return TabIcons(window: w.scriptID, tabs: tabs, groups: groups)
     }
 }
 

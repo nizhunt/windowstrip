@@ -20,6 +20,31 @@ func dropOwnWindowSticky(_ window: CGWindowID) {
     _ = CGSClearWindowTags(CGSMainConnectionID(), window, &tags, 64)
 }
 
+/// Windows that are off screen yet belong to a desktop a display shows:
+/// minimised windows and windows of hidden apps keep their desktop. In the
+/// helper's onscreen format ("id,pid,layer,alpha,x,y,w,h,owner", separated by
+/// U+001F). Off-screen layer-0 windows of at least 80 × 60 are checked one by
+/// one, a few ms in all, so this runs on events and a slow timer only.
+func parkedWindows() -> String {
+    guard let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return "" }
+    let current = SpaceState.now().current
+    guard !current.isEmpty else { return "" }
+    var parts: [String] = []
+    for w in info {
+        guard (w[kCGWindowLayer as String] as? Int ?? 0) == 0, (w[kCGWindowIsOnscreen as String] as? Bool) != true,
+              let id = w[kCGWindowNumber as String] as? UInt32,
+              let pid = w[kCGWindowOwnerPID as String] as? Int32,
+              let dict = w[kCGWindowBounds as String] as? [String: Any],
+              let b = CGRect(dictionaryRepresentation: dict as CFDictionary), b.width >= 80, b.height >= 60,
+              !SpaceState.spaces(of: id).isDisjoint(with: current) else { continue }
+        let alpha = w[kCGWindowAlpha as String] as? Double ?? 1
+        let owner = (w[kCGWindowOwnerName as String] as? String ?? "?")
+            .replacingOccurrences(of: "\u{1f}", with: " ").replacingOccurrences(of: "\n", with: " ")
+        parts.append("\(id),\(pid),0,\(alpha),\(b.minX),\(b.minY),\(b.width),\(b.height),\(owner)")
+    }
+    return parts.joined(separator: "\u{1f}")
+}
+
 struct SpaceState {
     /// Displays whose current Space belongs to a full-screen app (Space type
     /// 4), by UUID. "Main" stands for every display when they share Spaces.

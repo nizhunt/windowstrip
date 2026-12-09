@@ -10,7 +10,7 @@
 // Here the call can block without touching WindowStrip's connection.
 //
 // Protocol, one line each way:
-//   request:  "<id> onscreen"  or  "<id> all"
+//   request:  "<id> onscreen", "<id> parked" or "<id> all"
 //   reply:    "<id>\t<microseconds>\t<full-screen>\t<desktops>\t<left out>\t<windows>"
 // onscreen: windows separated by U+001F, each "id,pid,layer,alpha,x,y,w,h,owner"
 //           (front to back; the owner name is last because it can contain commas).
@@ -21,6 +21,10 @@
 //           windows were dropped because they sit only on Spaces no display
 //           shows (during a desktop switch the window server lists both
 //           desktops' windows as on screen).
+// parked:   windows that are off screen but belong to a desktop a display is
+//           showing (minimised windows, windows of hidden apps, and some
+//           helper windows the app sorts out), in the onscreen format; the
+//           other fields empty.
 // all:      window ids separated by commas (every window, every Space); the
 //           other fields empty.
 // The helper exits when its stdin closes, so it dies with WindowStrip.
@@ -63,11 +67,14 @@ signal(SIGPIPE, SIG_IGN)
 while let line = readLine() {
     let fields = line.split(separator: " ")
     guard let id = fields.first else { continue }
-    let all = fields.count > 1 && fields[1] == "all"
+    let kind = fields.count > 1 ? fields[1] : "onscreen"
     let start = uptimeUs()
     let reply: String
-    if all {
+    if kind == "all" {
         let body = allIDs()
+        reply = "\(id)\t\(uptimeUs() - start)\t\t\t\t\(body)\n"
+    } else if kind == "parked" {
+        let body = parkedWindows()
         reply = "\(id)\t\(uptimeUs() - start)\t\t\t\t\(body)\n"
     } else {
         let (body, spaces, leftOut) = onScreen()

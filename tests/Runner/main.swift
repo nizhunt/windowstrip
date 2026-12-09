@@ -110,6 +110,8 @@ struct StripPanel: Decodable {
     let frame: Box
     let iconAreaMaxX: Double?
     let buttons: [StripButton]
+    /// Windows the bar has no room for, counted on its "+N" button.
+    let overflow: Int?
 }
 
 struct TooltipState: Decodable {
@@ -1050,9 +1052,12 @@ final class Harness {
 
     /// Cursor away from the strip and the tooltip gone (unmeasured). A hidden
     /// tooltip in an older write counts: leaving cannot make it appear.
+    /// Moves away and waits out the tooltip's 0.5 s "still warm" spell, so
+    /// the next hover gets the first-tooltip wait (0.3 s at rest).
     func clearHover() {
         Mouse.move(to: awayPoint())
         _ = settle(after: 0, timeoutMs: 1000) { !$0.tipVisible }
+        sleepMs(600)
     }
 
     // MARK: Running
@@ -1426,7 +1431,8 @@ extension Harness {
 
         let textA = "\(Config.testAppName) \(Config.dot) \(a.title)"
         let t0 = try hover(a)
-        let showA = Expect("show A", t0, 250, .state { $0.tipShows(a.number) && $0.tooltip?.text == textA })
+        // The first tooltip waits 0.3 s for the pointer to rest.
+        let showA = Expect("show A", t0, 550, .state { $0.tipShows(a.number) && $0.tooltip?.text == textA })
         let seenA = watch([showA])
         guard seenA[0].latencyMs != nil else {
             let now = reader.latest?.tipText ?? "no state"
@@ -1464,6 +1470,7 @@ extension Harness {
 
         var problems: [String] = []
         var parts = ["show A \(msText(seenA[0].latencyMs!))"]
+        if seenA[0].latencyMs! < 250 { problems.append("the first tooltip showed after \(msText(seenA[0].latencyMs!)), before the pointer had rested 0.3 s") }
         if let sw = switched {
             parts.append("switch to B \(msText(sw.latency))")
             if sw.latency > 250 { problems.append("switch to B took \(msText(sw.latency)) (limit 250 ms)") }
@@ -1498,7 +1505,7 @@ extension Harness {
         clearHover()
         let expected = "\(Config.testAppName) \(Config.dot) New Title"
         let t0 = try hover(a)
-        let e = [Expect("text", t0, 500, .state { $0.tipShows(a.number) && $0.tooltip?.text == expected })]
+        let e = [Expect("text", t0, 650, .state { $0.tipShows(a.number) && $0.tooltip?.text == expected })]
         let seen = watch(e)
         let tooltip = reader.latest?.tipText ?? "no state"
         _ = moveAway()
