@@ -1542,7 +1542,17 @@ final class Controller: NSObject, StripViewDelegate {
         var matched = 0, changed = 0
         for cg in lastList where cg.pid == pid && cg.layer == 0 {
             var matches = open.filter { near($0.window.bounds, cg.frame) }
-            if matches.count > 1, let title = facts[cg.id]?.title { matches = matches.filter { $0.window.name == title } }
+            if matches.count != 1, let title = facts[cg.id]?.title, !title.isEmpty {
+                // Windows of the same size (two filling the screen on
+                // different desktops), or none at that size: the title tells
+                // them apart. The window's title is its active tab's, often
+                // with the browser's name after it ("Inbox - Helium").
+                let pool = matches.isEmpty ? open : matches
+                matches = pool.filter { w in
+                    let name = w.window.name
+                    return !name.isEmpty && (title == name || title.hasPrefix(name + " - "))
+                }
+            }
             guard matches.count == 1 else { continue }
             matched += 1
             tabTried.insert(cg.id)
@@ -1555,6 +1565,12 @@ final class Controller: NSObject, StripViewDelegate {
             tabIcons[cg.id] = icons
         }
         Log.debug("tabs", "pid \(pid): \(matched) windows on screen matched, \(changed) changed")
+        if matched == 0, !open.isEmpty {
+            // Positions only: why no window matched.
+            func box(_ r: CGRect) -> String { "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))" }
+            let screen = lastList.filter { $0.pid == pid && $0.layer == 0 }.map { box($0.frame) }
+            Log.debug("tabs", "pid \(pid): no match; on screen \(screen), the browser's windows \(open.map { box($0.window.bounds) })")
+        }
         if changed > 0 {
             lastSignature = ""
             Activity.run("apply(tabs)") { applyList("tabs") }
