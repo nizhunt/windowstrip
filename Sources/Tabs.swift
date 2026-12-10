@@ -401,6 +401,39 @@ final class FaviconStore {
         guard step == SQLITE_ROW, let blob = sqlite3_column_blob(stmt, 1) else { return nil }
         let data = Data(bytes: blob, count: Int(sqlite3_column_bytes(stmt, 1)))
         guard let image = NSImage(data: data) else { return nil }
-        return Icon(id: sqlite3_column_int64(stmt, 0), image: image)
+        return Icon(id: sqlite3_column_int64(stmt, 0), image: FaviconStore.onPlate(image))
+    }
+
+    /// A favicon made for light pages (GitHub's, X's) all but vanishes on
+    /// the bar's dark ground: few of its pixels are bright or coloured. It
+    /// gets a light plate behind it, as the page it comes from gives it.
+    static func onPlate(_ image: NSImage) -> NSImage {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return image }
+        let n = 16
+        var px = [UInt8](repeating: 0, count: n * n * 4)
+        let drawn = px.withUnsafeMutableBytes { buffer -> Bool in
+            guard let ctx = CGContext(data: buffer.baseAddress, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: n, height: n))
+            return true
+        }
+        guard drawn else { return image }
+        var shown = 0.0, bright = 0.0
+        for i in stride(from: 0, to: px.count, by: 4) {
+            let a = Double(px[i + 3]) / 255
+            guard a > 0.1 else { continue }
+            // The brightest channel, un-premultiplied: a deep blue counts
+            // as visible, a near-black grey doesn't.
+            let v = Double(max(px[i], px[i + 1], px[i + 2])) / 255 / a
+            shown += a
+            if v > 0.35 { bright += a }
+        }
+        guard shown > 0, bright / shown < 0.3 else { return image }
+        return NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+            NSColor(white: 0.93, alpha: 1).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
+            image.draw(in: rect.insetBy(dx: 2, dy: 2))
+            return true
+        }
     }
 }
